@@ -4,7 +4,7 @@ use rune::{Align, Color, Cursor, El, ScrollSpec, Spring, Tx, col, el, row, text,
 
 use crate::state::State;
 use crate::theme::{
-    CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FOLDER_OPEN, NOTE, PLUS, REFRESH, SEARCH, X,
+    CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FOLDER_OPEN, NOTE, PLUS, REFRESH, SEARCH, Theme, X,
     icon_path, palette, type_,
 };
 use crate::view::widgets::{brand_mark, icon_button, initials, status_dot};
@@ -371,6 +371,62 @@ pub fn sidebar(s: &State, dark: bool) -> El {
         )
         .child(switch);
 
+    let theme_knob = el()
+        .key("theme-knob")
+        .absolute(if dark { 16.0 } else { 2.0 }, 2.0)
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .fill(Color::WHITE)
+        .shadow(1.0, 2.0, p.shadow);
+    let theme_switch = el()
+        .key("theme-switch")
+        .role("switch")
+        .label("Dark mode")
+        .help("Switch between light and dark mode")
+        .checked(dark)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .size(34.0, 20.0)
+        .radius(10.0)
+        .fill(if dark { p.accent } else { p.ink.alpha(0.22) })
+        .motion(Spring::new(0.32, 0.72))
+        .press_scale(0.95)
+        .focus_ring(2.0, 2.0, p.accent)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let next = if dark { Theme::Light } else { Theme::Dark };
+            s.set_theme(next);
+            tx.set_color_scheme(next.color_scheme());
+        })
+        .child(theme_knob);
+    let theme_status = match s.theme {
+        Theme::System => {
+            if dark {
+                "System · Dark"
+            } else {
+                "System · Light"
+            }
+        }
+        Theme::Dark => "Dark theme",
+        Theme::Light => "Light theme",
+    };
+    let theme_row = row()
+        .key("theme-row")
+        .w_full()
+        .px(16.0)
+        .py(9.0)
+        .gap(8.0)
+        .items_center()
+        .justify_between()
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line_soft)
+        .child(
+            col()
+                .gap(1.0)
+                .child(text("Dark mode").font(type_::LABEL_STRONG).color(p.ink))
+                .child(text(theme_status).font(type_::TINY).color(p.ink_faint)),
+        )
+        .child(theme_switch);
+
     let footer = row()
         .key("account-footer")
         .w_full()
@@ -439,6 +495,7 @@ pub fn sidebar(s: &State, dark: bool) -> El {
         )
         .child(folder_header)
         .child(scroll)
+        .child(theme_row)
         .child(auto_row)
         .child(footer)
 }
@@ -472,6 +529,7 @@ pub fn sidebar_version(s: &State, dark: bool) -> u64 {
     s.dirty.hash(&mut h);
     s.settings_dirty().hash(&mut h);
     s.auto_save.hash(&mut h);
+    s.theme.hash(&mut h);
     s.search.text.hash(&mut h);
     s.selected_folder.hash(&mut h);
     s.collapsed.hash(&mut h);

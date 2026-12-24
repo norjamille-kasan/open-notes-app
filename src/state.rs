@@ -12,6 +12,7 @@ use rune::{Block, CloseResponse, Latest, Mark, QuitResponse, TextEdit, Tx, Waker
 use crate::markdown;
 use crate::secret::{self, SecretKey};
 use crate::storage::{self, Account, BootData, FileData, Op, PersistJob, StorageError};
+use crate::theme::Theme;
 
 pub const AUTOSAVE_DELAY_SECS: f64 = 1.1;
 
@@ -144,6 +145,8 @@ pub struct State {
 
     // Persistence
     pub auto_save: bool,
+    pub theme: Theme,
+    applied_theme: Option<Theme>,
     settings_dirty: bool,
     settings_rev: u64,
     pending_ops: Vec<Op>,
@@ -186,6 +189,8 @@ impl Default for State {
             next_id: 1,
             secret_key: None,
             auto_save: true,
+            theme: Theme::System,
+            applied_theme: Some(Theme::System),
             settings_dirty: false,
             settings_rev: 0,
             pending_ops: Vec::new(),
@@ -499,6 +504,7 @@ impl State {
         self.pending_deletes.clear();
         self.collapsed.retain(|f| self.folders.contains(f));
         self.auto_save = data.settings.auto_save;
+        self.theme = data.settings.theme;
         self.settings_dirty = false;
         self.inflight_settings_rev = None;
         self.dirty = false;
@@ -508,8 +514,12 @@ impl State {
         if !self.notes.iter().any(|n| Some(n.id) == self.selected_note) {
             self.selected_note = None;
         }
+        let kept_selection = preserve && self.selected_note.is_some();
         if self.selected_note.is_none() {
             self.selected_note = self.visible_notes().first().map(|n| n.id);
+        }
+        if self.selected_note.is_some() && !kept_selection {
+            self.preview = true;
         }
         if let Some(Dialog::MoveNote { note_id }) = &self.dialog
             && !self.notes.iter().any(|n| n.id == *note_id)
@@ -612,6 +622,16 @@ impl State {
         self.settings_rev = self.settings_rev.wrapping_add(1);
     }
 
+    pub fn set_theme(&mut self, theme: Theme) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        self.save_error = None;
+        self.settings_dirty = true;
+        self.settings_rev = self.settings_rev.wrapping_add(1);
+    }
+
     fn has_manual_unsaved(&self) -> bool {
         !self.auto_save && self.dirty
     }
@@ -639,6 +659,7 @@ impl State {
             .is_some_and(|id| self.visible_notes().iter().any(|n| n.id == id));
         if !current_visible {
             self.selected_note = self.visible_notes().first().map(|n| n.id);
+            self.preview = self.selected_note.is_some();
         }
         tx.instant();
     }
@@ -664,7 +685,7 @@ impl State {
             return;
         }
         self.selected_note = Some(id);
-        self.preview = false;
+        self.preview = true;
         self.dialog = None;
         tx.focus("note-editor", false);
     }
@@ -1056,6 +1077,7 @@ impl State {
         }
         if self.selected_note == Some(id) {
             self.selected_note = self.visible_notes().first().map(|n| n.id);
+            self.preview = self.selected_note.is_some();
             if self.selected_note.is_some() {
                 tx.focus("note-editor", false);
             }
@@ -1276,7 +1298,7 @@ impl State {
         self.dialog = None;
         self.selected_folder = Some(path);
         self.selected_note = self.visible_notes().first().map(|n| n.id);
-        self.preview = false;
+        self.preview = self.selected_note.is_some();
         self.mark_state_dirty();
     }
 
@@ -1374,6 +1396,7 @@ impl State {
         if self.selected_note.is_some_and(|id| removed.contains(&id)) {
             self.selected_note = None;
             self.selected_note = self.visible_notes().first().map(|n| n.id);
+            self.preview = self.selected_note.is_some();
         }
         self.dialog = None;
         self.mark_state_dirty();
@@ -1404,6 +1427,7 @@ impl State {
                 .is_some_and(|n| self.note_in_selected_folder(n));
             if self.selected_note == Some(note_id) && !still_visible {
                 self.selected_note = self.visible_notes().first().map(|n| n.id);
+                self.preview = self.selected_note.is_some();
             }
         }
         self.dialog = None;
@@ -1543,6 +1567,7 @@ impl State {
             ops.push(Op::SaveSettings {
                 content: storage::settings_json(&storage::Settings {
                     auto_save: self.auto_save,
+                    theme: self.theme,
                 }),
             });
         }
@@ -1854,6 +1879,11 @@ fn note_matches(note: &Note, query: &str) -> bool {
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if s.applied_theme != Some(s.theme) {
+        tx.set_color_scheme(s.theme.color_scheme());
+        s.applied_theme = Some(s.theme);
+        changed = true;
+    }
     if let Some(res) = s.boot.take() {
         changed = true;
         match res {

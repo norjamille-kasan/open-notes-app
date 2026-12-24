@@ -389,14 +389,20 @@ fn persist_pushes_new_notes_and_reconciles_remote_edits() {
                 content: "Hello from Open Notes, edited locally.\n".into(),
             },
             Op::SaveSettings {
-                content: settings_json(&Settings { auto_save: false }),
+                content: settings_json(&Settings {
+                    auto_save: false,
+                    ..Settings::default()
+                }),
             },
         ],
     };
     persist_in(work.path(), &job2).unwrap();
     assert_eq!(
         remote_file(bare.path(), SETTINGS_FILE),
-        settings_json(&Settings { auto_save: false })
+        settings_json(&Settings {
+            auto_save: false,
+            ..Settings::default()
+        })
     );
 
     assert_eq!(
@@ -449,14 +455,31 @@ fn persist_pushes_new_notes_and_reconciles_remote_edits() {
 
 #[test]
 fn settings_json_round_trips_and_ignores_bad_input() {
-    let off = settings_json(&Settings { auto_save: false });
+    let off = settings_json(&Settings {
+        auto_save: false,
+        ..Settings::default()
+    });
     assert!(off.contains("\"auto_save\": false"));
     assert!(!parse_settings(&off).auto_save);
-    let on = settings_json(&Settings { auto_save: true });
+    let on = settings_json(&Settings {
+        auto_save: true,
+        ..Settings::default()
+    });
     assert!(parse_settings(&on).auto_save);
     assert!(Settings::default().auto_save);
     assert!(parse_settings("not json").auto_save);
     assert!(parse_settings("{}").auto_save);
+    let dark = settings_json(&Settings {
+        auto_save: true,
+        theme: crate::theme::Theme::Dark,
+    });
+    assert!(dark.contains("\"theme\": \"dark\""));
+    assert_eq!(parse_settings(&dark).theme, crate::theme::Theme::Dark);
+    assert_eq!(
+        parse_settings("{\"theme\": \"light\"}").theme,
+        crate::theme::Theme::Light
+    );
+    assert_eq!(parse_settings("{}").theme, crate::theme::Theme::System);
     assert_eq!(
         commit_message(&[Op::SaveSettings {
             content: off.clone()
@@ -477,7 +500,10 @@ fn settings_json_round_trips_and_ignores_bad_input() {
 #[test]
 fn apply_ops_writes_the_settings_file() {
     let t = TempDir::new("settings-ops");
-    let body = settings_json(&Settings { auto_save: false });
+    let body = settings_json(&Settings {
+        auto_save: false,
+        ..Settings::default()
+    });
     apply_ops(
         t.path(),
         &[Op::SaveSettings {
@@ -545,7 +571,10 @@ fn local_snapshot_reads_checkout_without_network_or_git_processes() {
 
     fs::write(
         root.join(SETTINGS_FILE),
-        settings_json(&Settings { auto_save: false }),
+        settings_json(&Settings {
+            auto_save: false,
+            ..Settings::default()
+        }),
     )
     .unwrap();
     fs::create_dir_all(root.join("Ideas")).unwrap();

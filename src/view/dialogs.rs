@@ -491,6 +491,7 @@ fn unlock_secret(passphrase: &rune::TextEdit, error: Option<&str>, p: Palette) -
             .label("Passphrase")
             .placeholder("Passphrase", p.ink_faint)
             .secure()
+            .single_line()
             .autofocus()
             .w_full()
             .on_edit_opt(|s: &mut State| match s.dialog.as_mut() {
@@ -538,6 +539,7 @@ fn create_secret_passphrase(
                 .label("Passphrase")
                 .placeholder("At least 8 characters", p.ink_faint)
                 .secure()
+                .single_line()
                 .autofocus()
                 .select_all_on_focus(true)
                 .w_full()
@@ -556,6 +558,7 @@ fn create_secret_passphrase(
                 .label("Confirm passphrase")
                 .placeholder("Repeat passphrase", p.ink_faint)
                 .secure()
+                .single_line()
                 .select_all_on_focus(true)
                 .w_full()
                 .on_edit_opt(|s: &mut State| match s.dialog.as_mut() {

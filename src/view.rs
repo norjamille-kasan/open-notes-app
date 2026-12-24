@@ -15,7 +15,7 @@ use crate::theme::palette;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(crate::theme::UI_SCALE);
-    let dark = cx.system_dark();
+    let dark = s.theme.is_dark(cx.system_dark());
     match &s.phase {
         Phase::Loading => onboarding::loading_dark(dark),
         Phase::Auth(message) => onboarding::auth(message, dark),

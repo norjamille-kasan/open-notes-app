@@ -1,7 +1,51 @@
 //! Visual identity: a warm paper palette for day, ink and ember for night, plus the app's
 //! typographic scale and line icons.
 
-use rune::{Color, El, LineCap, Shape, canvas, hex};
+use rune::{Color, ColorScheme, El, LineCap, Shape, canvas, hex};
+
+/// Theme preference saved in the repository settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+
+    pub fn color_scheme(self) -> ColorScheme {
+        match self {
+            Self::System => ColorScheme::System,
+            Self::Light => ColorScheme::Light,
+            Self::Dark => ColorScheme::Dark,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
 
 /// Global UI scale. The view lays out at `1.0 / UI_SCALE` points across the window, so lowering
 /// this shrinks text, cards, inputs, buttons and spacing together without touching their sizes.

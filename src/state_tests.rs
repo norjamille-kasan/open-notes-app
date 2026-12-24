@@ -574,10 +574,14 @@ fn boot_install_adopts_settings_from_the_repository() {
         folders: Vec::new(),
         branch: "main".into(),
         repo_dir: std::path::PathBuf::from("/tmp/open-notes-test"),
-        settings: Settings { auto_save: false },
+        settings: Settings {
+            auto_save: false,
+            theme: crate::theme::Theme::Dark,
+        },
     };
     s.install_boot(data, false);
     assert!(!s.auto_save);
+    assert_eq!(s.theme, crate::theme::Theme::Dark);
     assert!(!s.settings_dirty);
 }
 
@@ -1006,6 +1010,7 @@ fn boot_install_decrypts_secret_notes_when_unlocked_and_locks_them_otherwise() {
     assert!(note.words > 0);
     assert!(!note.dirty);
     assert_eq!(note.secret_raw, envelope);
+    assert!(unlocked.preview);
 
     let mut locked = State::demo();
     locked.install_boot(data, false);
@@ -1052,4 +1057,38 @@ fn settings_save_tracks_revisions_and_failures() {
     s.finish_save(Err(StorageError::Other("offline".into())), &mut tx);
     assert!(s.settings_dirty);
     assert_eq!(s.save_error.as_deref(), Some("offline"));
+}
+
+#[test]
+fn opening_notes_defaults_to_preview_and_new_notes_start_in_write_mode() {
+    let mut s = State::demo();
+    let mut tx = Tx::default();
+    let selected = s.selected_note.unwrap();
+    let other = s.notes.iter().find(|n| n.id != selected).unwrap().id;
+
+    s.apply_select_note(other, &mut tx);
+    assert_eq!(s.selected_note, Some(other));
+    assert!(s.preview);
+
+    s.apply_select_note(selected, &mut tx);
+    assert!(s.preview);
+
+    s.new_note(&mut tx);
+    assert!(!s.preview);
+}
+
+#[test]
+fn theme_preference_changes_and_marks_settings_dirty() {
+    let mut s = State::demo();
+    assert_eq!(s.theme, Theme::System);
+    assert!(!s.settings_dirty());
+    s.set_theme(Theme::Dark);
+    assert_eq!(s.theme, Theme::Dark);
+    assert!(s.settings_dirty());
+    let rev = s.settings_rev;
+    s.set_theme(Theme::Dark);
+    assert_eq!(s.settings_rev, rev, "setting the same theme is a no-op");
+    s.set_theme(Theme::Light);
+    assert_eq!(s.theme, Theme::Light);
+    assert_ne!(s.settings_rev, rev);
 }

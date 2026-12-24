@@ -32,18 +32,23 @@ pub const SETTINGS_FILE: &str = ".open-notes.json";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub auto_save: bool,
+    pub theme: crate::theme::Theme,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { auto_save: true }
+        Self {
+            auto_save: true,
+            theme: crate::theme::Theme::System,
+        }
     }
 }
 
 pub fn settings_json(settings: &Settings) -> String {
     format!(
-        "{{\n  \"version\": 1,\n  \"auto_save\": {}\n}}\n",
-        settings.auto_save
+        "{{\n  \"version\": 1,\n  \"auto_save\": {},\n  \"theme\": \"{}\"\n}}\n",
+        settings.auto_save,
+        settings.theme.as_str()
     )
 }
 
@@ -57,6 +62,18 @@ pub fn parse_settings(src: &str) -> Settings {
                 settings.auto_save = true;
             } else if value.starts_with("false") {
                 settings.auto_save = false;
+            }
+        }
+    }
+    if let Some(pos) = src.find("\"theme\"") {
+        let rest = &src[pos + "\"theme\"".len()..];
+        if let Some(colon) = rest.find(':') {
+            let value = rest[colon + 1..].trim_start();
+            if let Some(value) = value.strip_prefix('"')
+                && let Some(name) = value.split('"').next()
+                && let Some(theme) = crate::theme::Theme::parse(name)
+            {
+                settings.theme = theme;
             }
         }
     }

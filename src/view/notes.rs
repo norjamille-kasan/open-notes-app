@@ -167,21 +167,56 @@ pub fn notes_column(s: &State, dark: bool, now: i64) -> El {
                 .color(p.accent_ink.alpha(0.72)),
         );
 
+    let new_secret_button = row()
+        .key("new-secret")
+        .role("button")
+        .label("New secret note")
+        .help("New encrypted note")
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(38.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .radius(10.0)
+        .fill(p.card)
+        .border(1.0, p.line)
+        .hover_fill(p.accent_soft)
+        .press_fill(p.accent.alpha(0.22))
+        .press_scale(0.985)
+        .focus_ring(2.0, 2.0, p.accent)
+        .on_press(|s: &mut State, tx: &mut Tx| s.new_secret_note(tx))
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon_path(LOCK, 15.0, p.accent))
+                .child(
+                    text("New secret note")
+                        .font(type_::LABEL_STRONG)
+                        .color(p.ink),
+                ),
+        )
+        .child(
+            text("Encrypted")
+                .font(type_::TINY)
+                .color(p.ink_soft)
+                .px(7.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(p.sheet),
+        );
+
     let action_area = col()
         .w_full()
         .px(18.0)
         .pb(10.0)
         .gap(7.0)
         .child(new_button)
-        .child(
-            secondary_button(
-                "new-secret",
-                "New secret note",
-                p,
-                |s: &mut State, tx: &mut Tx| s.new_secret_note(tx),
-            )
-            .w_full(),
-        );
+        .child(new_secret_button);
 
     let empty: Option<El> = if visible.is_empty() {
         if searching {

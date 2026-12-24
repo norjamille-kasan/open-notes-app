@@ -71,6 +71,9 @@ fn scenes() -> &'static [Scene] {
             *s = State::demo();
             let id = s.add_locked_demo_secret();
             s.open_unlock_secret_dialog(id);
+            if let Some(Dialog::UnlockSecret { passphrase, .. }) = &mut s.dialog {
+                passphrase.replace_text("secret");
+            }
         }),
         ("welcome", |s| {
             *s = State::scene_auth(
