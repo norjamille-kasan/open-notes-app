@@ -41,6 +41,34 @@ displayed.
 Local checkout location: `$XDG_DATA_HOME/open-notes/repo` (default
 `~/.local/share/open-notes/repo`). Set `OPEN_NOTES_DIR` to use a different checkout directory.
 
+## Releases
+
+There is no store involved. Downloadable builds are attached to this repository's
+[Releases](../../releases) page as GitHub Release assets.
+
+Tagging a version triggers `.github/workflows/release.yml`, which builds the optimized Linux
+binary on Ubuntu and attaches `open-notes-<tag>-linux-x86_64.tar.gz` plus a `.sha256` checksum
+to that tag's release:
+
+```sh
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+To make the same artifact locally without CI:
+
+```sh
+cargo build --release
+tar -czf open-notes-v0.1.1-linux-x86_64.tar.gz -C target/release open-notes
+sha256sum open-notes-v0.1.1-linux-x86_64.tar.gz > open-notes-v0.1.1-linux-x86_64.tar.gz.sha256
+gh release create v0.1.1 open-notes-v0.1.1-linux-x86_64.tar.gz open-notes-v0.1.1-linux-x86_64.tar.gz.sha256 \
+  --title "Open Notes v0.1.1" --generate-notes
+```
+
+The binary links against the system glibc and needs `gh` and `git` at runtime. macOS and
+Windows artifacts can be added as extra jobs in the same workflow; the source is portable, but
+only Linux has been built and tested so far.
+
 ## How storage works
 
 ```
