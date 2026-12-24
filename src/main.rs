@@ -83,9 +83,6 @@ pub fn spec() -> AppSpec<State> {
         scenes: scenes(),
         min_size: Some((1040.0, 640.0)),
         setup: Some(|s: &mut State, waker| {
-            if !s.boot_started {
-                s.load_prefs();
-            }
             s.attach_waker(waker);
             s.start_boot();
         }),

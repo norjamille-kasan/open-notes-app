@@ -497,12 +497,115 @@ fn autosave_off_does_not_arm_the_save_timer() {
     assert!(s.save_due.is_none());
     assert!(!s.save_in_flight);
 
-    // Turning auto-save back on lets the next poll arm the debounce without saving at once.
+    // Turning auto-save back on marks settings dirty; ignore that here to isolate note autosave.
     s.toggle_auto_save();
     assert!(s.auto_save);
+    assert!(s.settings_dirty);
+    s.settings_dirty = false;
     assert!(!poll(&mut s, 0.0, &mut tx));
     assert!(s.save_due.is_some());
     assert!(!s.save_in_flight);
     assert!(!poll(&mut s, 0.2, &mut tx));
     assert!(!s.save_in_flight);
+}
+
+#[test]
+fn toggling_auto_save_marks_the_repo_settings_dirty() {
+    let mut s = State::demo();
+    s.settings_dirty = false;
+    let rev = s.settings_rev;
+    s.toggle_auto_save();
+    assert!(!s.auto_save);
+    assert!(s.settings_dirty);
+    assert_eq!(s.settings_rev, rev + 1);
+}
+
+#[test]
+#[ignore]
+fn bench_typing_frame_cost() {
+    use rune::{Env, Runtime};
+    let mut state = State::demo();
+    state.auto_save = false;
+    let mut rt = Runtime::new(
+        state,
+        crate::view::view,
+        (1280.0, 820.0),
+        Env {
+            system_dark: false,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    let id = rt.state.selected_note.unwrap();
+    let n = 120usize;
+    let start = std::time::Instant::now();
+    for i in 0..n {
+        if let Some(note) = rt.state.notes.iter_mut().find(|n| n.id == id) {
+            note.edit.set_caret(0);
+            note.edit.insert("word ");
+        }
+        rt.state.content_changed(id);
+        rt.frame(1.0 / 60.0);
+        let _ = i;
+    }
+    let per = start.elapsed() / n as u32;
+    eprintln!(
+        "typing frame cost over {n} frames: {:.3} ms/frame",
+        per.as_secs_f64() * 1000.0
+    );
+}
+
+#[test]
+fn boot_install_adopts_settings_from_the_repository() {
+    use crate::storage::{Account, BootData, Settings};
+    let mut s = State::default();
+    let data = BootData {
+        account: Account {
+            login: "tester".into(),
+            name: "Test Er".into(),
+        },
+        files: Vec::new(),
+        folders: Vec::new(),
+        branch: "main".into(),
+        repo_dir: std::path::PathBuf::from("/tmp/open-notes-test"),
+        settings: Settings { auto_save: false },
+    };
+    s.install_boot(data, false);
+    assert!(!s.auto_save);
+    assert!(!s.settings_dirty);
+}
+
+#[test]
+fn settings_save_tracks_revisions_and_failures() {
+    use crate::storage::StorageError;
+    let mut s = State::demo();
+    let mut tx = Tx::default();
+
+    s.settings_dirty = true;
+    s.settings_rev = 3;
+    s.inflight_settings_rev = Some(3);
+    s.save_in_flight = true;
+    s.saving = true;
+    s.finish_save(Ok(()), &mut tx);
+    assert!(!s.settings_dirty);
+    assert!(!s.saving && !s.save_in_flight);
+
+    // A newer toggle during the save stays dirty.
+    s.settings_dirty = true;
+    s.settings_rev = 4;
+    s.inflight_settings_rev = Some(3);
+    s.save_in_flight = true;
+    s.saving = true;
+    s.finish_save(Ok(()), &mut tx);
+    assert!(s.settings_dirty);
+
+    // A failed save keeps the setting dirty and surfaces the error.
+    s.settings_dirty = true;
+    s.settings_rev = 5;
+    s.inflight_settings_rev = Some(5);
+    s.save_in_flight = true;
+    s.saving = true;
+    s.finish_save(Err(StorageError::Other("offline".into())), &mut tx);
+    assert!(s.settings_dirty);
+    assert_eq!(s.save_error.as_deref(), Some("offline"));
 }

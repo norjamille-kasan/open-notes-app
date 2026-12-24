@@ -3,17 +3,41 @@
 use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::state::{Note, State};
-use crate::storage;
 use crate::theme::{FOLDER, PENCIL, PLUS, SEARCH, TRASH, icon_path, palette, type_};
 use crate::view::widgets::{
     centered_note_icon, folder_display, icon_button, icon_button_tinted, primary_button,
     relative_time, secondary_button, shortcut,
 };
 
-pub fn notes_column(s: &State, dark: bool) -> El {
+/// Version for the memoized notes column. While typing in the body (and not searching) the
+/// note's title, snippet, folder and updated time stay the same, so the list is reused.
+pub fn notes_column_version(s: &State, dark: bool, now: i64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dark.hash(&mut h);
+    s.selected_folder.hash(&mut h);
+    s.search.text.hash(&mut h);
+    s.selected_note.hash(&mut h);
+    let searching = s.has_search();
+    searching.hash(&mut h);
+    s.notes.len().hash(&mut h);
+    for note in &s.notes {
+        note.id.hash(&mut h);
+        note.folder.hash(&mut h);
+        note.title.text.hash(&mut h);
+        note.snippet.hash(&mut h);
+        note.updated_ms.hash(&mut h);
+        relative_time(note.updated_ms, now).hash(&mut h);
+        if searching {
+            note.rev.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+pub fn notes_column(s: &State, dark: bool, now: i64) -> El {
     let p = palette(dark);
     let visible = s.visible_notes();
-    let now = storage::now_ms();
     let query = s.search.text.trim().to_string();
     let searching = !query.is_empty();
     let selected_folder = s.selected_folder.clone();
@@ -253,7 +277,7 @@ fn note_card(
     let mut card = col()
         .key(format!("note-{id}"))
         .role("button")
-        .label(format!("{title}, {} words", note.words))
+        .label(format!("{title}, note"))
         .focusable(true)
         .press_on_return()
         .cursor(Cursor::Pointer)

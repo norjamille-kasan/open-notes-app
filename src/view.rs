@@ -7,6 +7,7 @@ pub mod onboarding;
 pub mod sidebar;
 pub mod widgets;
 
+use rune::memo::memo_with_hash;
 use rune::{Cx, El, KeyEvent, Tx, col, row};
 
 use crate::state::{Phase, State};
@@ -21,6 +22,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Phase::Error(message) => onboarding::error(message, dark),
         Phase::Ready => {
             let p = palette(dark);
+            let now = crate::storage::now_ms();
+            let sidebar = memo_with_hash("sidebar", sidebar::sidebar_version(s, dark), || {
+                sidebar::sidebar(s, dark)
+            });
+            let notes_column = memo_with_hash(
+                "notes-column",
+                notes::notes_column_version(s, dark, now),
+                || notes::notes_column(s, dark, now),
+            );
             let mut root = col()
                 .key("root")
                 .w_full()
@@ -33,8 +43,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .h_full()
                         .grow(1.0)
                         .min_h(0.0)
-                        .child(sidebar::sidebar(s, dark))
-                        .child(notes::notes_column(s, dark))
+                        .child(sidebar)
+                        .child(notes_column)
                         .child(editor::editor_pane(s, dark)),
                 )
                 .on_key_preview(shortcuts);

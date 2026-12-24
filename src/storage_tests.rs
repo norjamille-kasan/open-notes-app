@@ -289,9 +289,16 @@ fn persist_pushes_new_notes_and_reconciles_remote_edits() {
                 new_path: "Journal/Welcome.md".into(),
                 content: "Hello from Open Notes, edited locally.\n".into(),
             },
+            Op::SaveSettings {
+                content: settings_json(&Settings { auto_save: false }),
+            },
         ],
     };
     persist_in(work.path(), &job2).unwrap();
+    assert_eq!(
+        remote_file(bare.path(), SETTINGS_FILE),
+        settings_json(&Settings { auto_save: false })
+    );
 
     assert_eq!(
         remote_file(bare.path(), "Journal/Day one.md"),
@@ -334,5 +341,147 @@ fn persist_pushes_new_notes_and_reconciles_remote_edits() {
     };
     persist_in(work.path(), &job3).unwrap();
     let tree = git_ok(bare.path(), &["ls-tree", "-r", "--name-only", "main"]);
-    assert!(tree.trim().is_empty(), "everything deleted:\n{tree}");
+    assert_eq!(
+        tree.trim(),
+        SETTINGS_FILE,
+        "notes deleted, settings kept:\n{tree}"
+    );
+}
+
+#[test]
+fn settings_json_round_trips_and_ignores_bad_input() {
+    let off = settings_json(&Settings { auto_save: false });
+    assert!(off.contains("\"auto_save\": false"));
+    assert!(!parse_settings(&off).auto_save);
+    let on = settings_json(&Settings { auto_save: true });
+    assert!(parse_settings(&on).auto_save);
+    assert!(Settings::default().auto_save);
+    assert!(parse_settings("not json").auto_save);
+    assert!(parse_settings("{}").auto_save);
+    assert_eq!(
+        commit_message(&[Op::SaveSettings {
+            content: off.clone()
+        }]),
+        "Update settings"
+    );
+    let save = Op::SaveNote {
+        old_path: None,
+        new_path: "Ideas/Plan.md".into(),
+        content: String::new(),
+    };
+    assert_eq!(
+        commit_message(&[save, Op::SaveSettings { content: off }]),
+        "Update 1 note and settings"
+    );
+}
+
+#[test]
+fn apply_ops_writes_the_settings_file() {
+    let t = TempDir::new("settings-ops");
+    let body = settings_json(&Settings { auto_save: false });
+    apply_ops(
+        t.path(),
+        &[Op::SaveSettings {
+            content: body.clone(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(t.path().join(SETTINGS_FILE)).unwrap(),
+        body
+    );
+    assert!(!read_settings(t.path()).auto_save);
+    assert_eq!(
+        fs::read_to_string(t.path().join(SETTINGS_FILE)).unwrap(),
+        body
+    );
+}
+
+#[test]
+fn ensure_settings_file_seeds_and_pushes_older_notebooks() {
+    let bare = TempDir::new("settings-bare");
+    let bare_str = bare.path().to_string_lossy().into_owned();
+    git_ok(bare.path(), &["init", "--bare", "-b", "main"]);
+    let work = TempDir::new("settings-work");
+    git_ok(work.path(), &["init", "-b", "main"]);
+    git_ok(work.path(), &["remote", "add", "origin", &bare_str]);
+    fs::write(work.path().join("Welcome.md"), "Hi\n").unwrap();
+    let account = Account {
+        login: "tester".into(),
+        name: "Test Er".into(),
+    };
+    commit_all(work.path(), &account, "Initial").unwrap();
+    push_with_recovery(work.path(), "main", &account).unwrap();
+
+    ensure_settings_file(&account, work.path()).unwrap();
+    assert!(work.path().join(SETTINGS_FILE).is_file());
+    assert_eq!(
+        remote_file(bare.path(), SETTINGS_FILE),
+        settings_json(&Settings::default())
+    );
+    // Calling it again when the file exists is a no-op.
+    ensure_settings_file(&account, work.path()).unwrap();
+    assert_eq!(
+        git_ok(bare.path(), &["log", "--oneline"]).lines().count(),
+        2
+    );
+}
+
+#[test]
+fn local_snapshot_reads_checkout_without_network_or_git_processes() {
+    let t = TempDir::new("snapshot");
+    let root = t.path();
+    // No checkout yet.
+    assert!(local_snapshot_in(root).is_none());
+
+    let git_dir = root.join(".git");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::write(
+        git_dir.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = git@github.com:octocat/open-notes.git\n",
+    )
+    .unwrap();
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/trunk\n").unwrap();
+    assert!(local_snapshot_in(root).is_none(), "needs the settings file");
+
+    fs::write(
+        root.join(SETTINGS_FILE),
+        settings_json(&Settings { auto_save: false }),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("Ideas")).unwrap();
+    fs::write(root.join("Welcome.md"), "Hello\n").unwrap();
+    fs::write(root.join("Ideas").join("Plan.md"), "Plan\n").unwrap();
+
+    let snap = local_snapshot_in(root).unwrap();
+    assert_eq!(snap.account.login, "octocat");
+    assert_eq!(snap.branch, "trunk");
+    assert!(!snap.settings.auto_save);
+    let paths: Vec<&str> = snap.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["Ideas/Plan.md", "Welcome.md"]);
+    assert_eq!(snap.folders, vec!["Ideas".to_string()]);
+}
+
+#[test]
+fn github_login_is_parsed_from_https_and_ssh_remotes() {
+    assert_eq!(
+        login_from_git_config(
+            "[remote \"origin\"]\n\turl = https://github.com/norjamille-kasan/open-notes\n"
+        ),
+        Some("norjamille-kasan".into())
+    );
+    assert_eq!(
+        login_from_git_config(
+            "[remote \"origin\"]\n\turl = git@github.com:octocat/open-notes.git\n"
+        ),
+        Some("octocat".into())
+    );
+    assert_eq!(
+        login_from_git_config("[remote \"origin\"]\n\turl = https://example.com/other/repo.git\n"),
+        None
+    );
+    assert_eq!(
+        login_from_git_config("[remote \"origin\"]\n\turl = https://github.com/open-notes\n"),
+        None
+    );
 }

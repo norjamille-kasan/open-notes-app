@@ -11,9 +11,63 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const REPO_NAME: &str = "open-notes";
+
+/// Serializes every repository/git operation across worker threads so a background sync and an
+/// autosave never run `git` commands against the same checkout at once.
+static REPO_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_repo() -> MutexGuard<'static, ()> {
+    REPO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Hidden settings file kept in the root of the notes repository.
+pub const SETTINGS_FILE: &str = ".open-notes.json";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub auto_save: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { auto_save: true }
+    }
+}
+
+pub fn settings_json(settings: &Settings) -> String {
+    format!(
+        "{{\n  \"version\": 1,\n  \"auto_save\": {}\n}}\n",
+        settings.auto_save
+    )
+}
+
+pub fn parse_settings(src: &str) -> Settings {
+    let mut settings = Settings::default();
+    if let Some(pos) = src.find("\"auto_save\"") {
+        let rest = &src[pos + "\"auto_save\"".len()..];
+        if let Some(colon) = rest.find(':') {
+            let value = rest[colon + 1..].trim_start();
+            if value.starts_with("true") {
+                settings.auto_save = true;
+            } else if value.starts_with("false") {
+                settings.auto_save = false;
+            }
+        }
+    }
+    settings
+}
+
+fn read_settings(dir: &Path) -> Settings {
+    fs::read_to_string(dir.join(SETTINGS_FILE))
+        .map(|src| parse_settings(&src))
+        .unwrap_or_default()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
@@ -45,6 +99,7 @@ pub struct BootData {
     pub folders: Vec<String>,
     pub branch: String,
     pub repo_dir: PathBuf,
+    pub settings: Settings,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +121,9 @@ pub enum Op {
     },
     DeleteNote {
         path: String,
+    },
+    SaveSettings {
+        content: String,
     },
 }
 
@@ -121,42 +179,72 @@ pub fn now_ms() -> i64 {
 /// Detect the signed-in GitHub account, make sure `open-notes` exists, sync the local checkout,
 /// and return every Markdown file and folder in it. Creates the repo and starter notes on first run.
 pub fn boot() -> Result<BootData, StorageError> {
-    let account = detect_account()?;
-    let repo = ensure_repo(&account)?;
+    let _guard = lock_repo();
+    boot_locked()
+}
+
+fn boot_locked() -> Result<BootData, StorageError> {
+    // The account lookup and repository lookup are independent network calls; overlap them so
+    // startup waits for one round trip instead of two.
+    let (account_res, repo_res) = std::thread::scope(|scope| {
+        let account = scope.spawn(detect_account);
+        let repo = scope.spawn(|| view_repo_named(None));
+        (account.join(), repo.join())
+    });
+    let account =
+        account_res.map_err(|_| StorageError::Other("GitHub account check failed".into()))??;
+    let existing =
+        repo_res.map_err(|_| StorageError::Other("GitHub repository check failed".into()))??;
+    let repo = match existing {
+        Some(repo) => repo,
+        None => ensure_repo(&account)?,
+    };
     let dir = repo_dir();
     ensure_checkout(&account, &repo, &dir)?;
+    ensure_settings_file(&account, &dir)?;
     let (files, folders) = load_tree(&dir)?;
+    let settings = read_settings(&dir);
     Ok(BootData {
         account,
         files,
         folders,
         branch: repo.branch,
         repo_dir: dir,
+        settings,
     })
 }
 
 /// Pull remote changes and push any local commits, then re-read the working tree. Used by the
 /// Sync button once local edits have been saved.
 pub fn refresh() -> Result<BootData, StorageError> {
+    let _guard = lock_repo();
+    refresh_locked()
+}
+
+fn refresh_locked() -> Result<BootData, StorageError> {
     let account = detect_account()?;
     let dir = repo_dir();
     if !dir.join(".git").exists() {
-        return boot();
+        return boot_locked();
     }
     let branch = current_branch(&dir)?;
     reconcile_with_remote(&dir, &branch, &account)?;
+    ensure_settings_file(&account, &dir)?;
     let (files, folders) = load_tree(&dir)?;
+    let settings = read_settings(&dir);
     Ok(BootData {
         account,
         files,
         folders,
         branch,
         repo_dir: dir,
+        settings,
     })
 }
 
 /// Apply note and folder operations to the checkout, commit them, and push.
 pub fn persist(job: PersistJob) -> Result<(), StorageError> {
+    let _guard = lock_repo();
     let dir = repo_dir();
     persist_in(&dir, &job)
 }
@@ -207,78 +295,78 @@ fn detect_account() -> Result<Account, StorageError> {
     Ok(Account { login, name })
 }
 
-fn ensure_repo(account: &Account) -> Result<RepoInfo, StorageError> {
-    let spec = format!("{}/{}", account.login, REPO_NAME);
+fn view_repo_named(spec: Option<&str>) -> Result<Option<RepoInfo>, StorageError> {
     let jq = r#"[.nameWithOwner, (.defaultBranchRef.name // ""), (.isEmpty | tostring)] | @tsv"#;
-    let mut out = gh(&[
-        "repo",
-        "view",
-        &spec,
+    let mut args: Vec<&str> = vec!["repo", "view"];
+    if let Some(spec) = spec {
+        args.push(spec);
+    }
+    args.extend([
         "--json",
         "nameWithOwner,defaultBranchRef,isEmpty",
         "--jq",
         jq,
     ]);
-    if let Err(err) = &out
-        && is_missing_repo(err)
-    {
-        gh(&[
-            "repo",
-            "create",
-            REPO_NAME,
-            "--private",
-            "--description",
-            "Markdown notes synced by Open Notes",
-        ])
-        .map_err(|e| {
-            if is_auth_problem(&e) {
-                StorageError::Auth(format!(
-                    "GitHub refused to create the repository: {}",
-                    short_error(&e)
-                ))
-            } else {
-                StorageError::Other(format!(
-                    "Couldn't create the GitHub repository open-notes: {}",
-                    short_error(&e)
-                ))
-            }
-        })?;
-        out = gh(&[
-            "repo",
-            "view",
-            &spec,
-            "--json",
-            "nameWithOwner,defaultBranchRef,isEmpty",
-            "--jq",
-            jq,
-        ]);
-    }
-    let out = out.map_err(|e| {
-        if is_auth_problem(&e) {
-            StorageError::Auth(format!(
+    let out = match gh(&args) {
+        Ok(out) => out,
+        Err(e) if is_missing_repo(&e) => return Ok(None),
+        Err(e) if is_auth_problem(&e) => {
+            return Err(StorageError::Auth(format!(
                 "GitHub didn't recognize this sign-in: {}",
                 short_error(&e)
-            ))
-        } else {
-            StorageError::Other(format!(
-                "Couldn't open {spec} on GitHub: {}",
-                short_error(&e)
-            ))
+            )));
         }
-    })?;
+        Err(e) => {
+            return Err(StorageError::Other(format!(
+                "Couldn't check open-notes on GitHub: {}",
+                short_error(&e)
+            )));
+        }
+    };
     let line = out.lines().next().unwrap_or("").trim();
     let cols: Vec<&str> = line.split('\t').collect();
+    let full = cols.first().copied().unwrap_or("").trim();
     let mut branch = cols.get(1).copied().unwrap_or("").trim().to_string();
     let is_empty = cols.get(2).is_some_and(|v| v.trim() == "true");
     if branch.is_empty() {
-        // An empty repository can report no default branch ref; ask the REST API instead.
-        branch = gh(&["api", &format!("repos/{spec}"), "--jq", ".default_branch"])
+        branch = gh(&["api", &format!("repos/{full}"), "--jq", ".default_branch"])
             .map(|s| s.trim().to_string())
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "main".into());
     }
-    Ok(RepoInfo { branch, is_empty })
+    Ok(Some(RepoInfo { branch, is_empty }))
+}
+
+fn ensure_repo(account: &Account) -> Result<RepoInfo, StorageError> {
+    let spec = format!("{}/{}", account.login, REPO_NAME);
+    if let Some(info) = view_repo_named(Some(&spec))? {
+        return Ok(info);
+    }
+    gh(&[
+        "repo",
+        "create",
+        REPO_NAME,
+        "--private",
+        "--description",
+        "Markdown notes synced by Open Notes",
+    ])
+    .map_err(|e| {
+        if is_auth_problem(&e) {
+            StorageError::Auth(format!(
+                "GitHub refused to create the repository: {}",
+                short_error(&e)
+            ))
+        } else {
+            StorageError::Other(format!(
+                "Couldn't create the GitHub repository open-notes: {}",
+                short_error(&e)
+            ))
+        }
+    })?;
+    view_repo_named(Some(&spec))?.ok_or_else(|| {
+        StorageError::Other("open-notes was created but GitHub didn't return it yet".into())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -522,14 +610,96 @@ fn write_starter_notes(dir: &Path) -> Result<(), StorageError> {
         }
         fs::write(path, body)?;
     }
+    fs::write(dir.join(SETTINGS_FILE), settings_json(&Settings::default()))?;
     Ok(())
+}
+
+/// Make sure an existing checkout has the settings file. Older notebooks get it on their next
+/// launch; fresh notebooks are seeded with it when created.
+fn ensure_settings_file(account: &Account, dir: &Path) -> Result<(), StorageError> {
+    let path = dir.join(SETTINGS_FILE);
+    if path.is_file() {
+        return Ok(());
+    }
+    fs::write(&path, settings_json(&Settings::default()))?;
+    let branch = current_branch(dir)?;
+    commit_all(dir, account, "Add Open Notes settings")?;
+    reconcile_with_remote(dir, &branch, account)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Instant local snapshot (used before the background GitHub sync finishes)
+// ---------------------------------------------------------------------------
+
+/// Read the local checkout without any network or child processes. The app paints these notes
+/// immediately on warm launches while [`boot`] syncs with GitHub in the background.
+pub fn local_snapshot() -> Option<BootData> {
+    local_snapshot_in(&repo_dir())
+}
+
+fn local_snapshot_in(dir: &Path) -> Option<BootData> {
+    if !dir.join(".git").is_dir() || !dir.join(SETTINGS_FILE).is_file() {
+        return None;
+    }
+    let account = local_account(dir);
+    let branch = local_branch(dir).unwrap_or_else(|| "main".into());
+    let (mut files, folders) = scan_tree(dir).ok()?;
+    files.sort_by_key(|a| a.path.to_lowercase());
+    let settings = read_settings(dir);
+    Some(BootData {
+        account,
+        files,
+        folders,
+        branch,
+        repo_dir: dir.to_path_buf(),
+        settings,
+    })
+}
+
+fn local_account(dir: &Path) -> Account {
+    let login = fs::read_to_string(dir.join(".git/config"))
+        .ok()
+        .and_then(|cfg| login_from_git_config(&cfg))
+        .unwrap_or_else(|| "GitHub".into());
+    Account {
+        login,
+        name: String::new(),
+    }
+}
+
+fn login_from_git_config(cfg: &str) -> Option<String> {
+    for line in cfg.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "url" {
+            continue;
+        }
+        let value = value.trim();
+        let Some(pos) = value.find("github.com") else {
+            continue;
+        };
+        let rest = value[pos + "github.com".len()..].trim_start_matches(['/', ':']);
+        let owner = rest.split('/').next().unwrap_or("").trim();
+        if !owner.is_empty() && owner != "open-notes" {
+            return Some(owner.to_string());
+        }
+    }
+    None
+}
+
+fn local_branch(dir: &Path) -> Option<String> {
+    let head = fs::read_to_string(dir.join(".git/HEAD")).ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?.trim();
+    (!branch.is_empty()).then(|| branch.to_string())
 }
 
 // ---------------------------------------------------------------------------
 // Loading the tree
 // ---------------------------------------------------------------------------
 
-fn load_tree(dir: &Path) -> Result<(Vec<FileData>, Vec<String>), StorageError> {
+fn scan_tree(dir: &Path) -> Result<(Vec<FileData>, Vec<String>), StorageError> {
     let mut files = Vec::new();
     let mut folders = BTreeSet::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -571,6 +741,11 @@ fn load_tree(dir: &Path) -> Result<(Vec<FileData>, Vec<String>), StorageError> {
             }
         }
     }
+    Ok((files, folders.into_iter().collect()))
+}
+
+fn load_tree(dir: &Path) -> Result<(Vec<FileData>, Vec<String>), StorageError> {
+    let (mut files, folders) = scan_tree(dir)?;
     let history = git_history_ms(dir);
     for file in &mut files {
         if let Some(ts) = history.get(&file.path) {
@@ -578,7 +753,7 @@ fn load_tree(dir: &Path) -> Result<(Vec<FileData>, Vec<String>), StorageError> {
         }
     }
     files.sort_by_key(|a| a.path.to_lowercase());
-    Ok((files, folders.into_iter().collect()))
+    Ok((files, folders))
 }
 
 /// Map each path to the timestamp (ms) of its most recent commit in the last 200 commits.
@@ -692,6 +867,10 @@ fn apply_ops(dir: &Path, ops: &[Op]) -> Result<(), StorageError> {
                     prune_empty_dirs(p.parent(), dir);
                 }
             }
+            Op::SaveSettings { content } => {
+                let p = safe_join(dir, SETTINGS_FILE).map_err(StorageError::Other)?;
+                fs::write(&p, content)?;
+            }
         }
     }
     Ok(())
@@ -753,6 +932,7 @@ fn commit_message(ops: &[Op]) -> String {
                 old_path, new_path, ..
             } => old_path.as_deref() != Some(new_path.as_str()),
             Op::DeleteNote { .. } => true,
+            Op::SaveSettings { .. } => false,
         })
         .collect();
     let total = ops.len();
@@ -783,10 +963,29 @@ fn commit_message(ops: &[Op]) -> String {
             Op::CreateFolder { path } => format!("Create folder {}", path),
             Op::RenameFolder { old, new } => format!("Rename folder {} to {}", old, new),
             Op::DeleteFolder { path } => format!("Delete folder {}", path),
+            Op::SaveSettings { .. } => "Update settings".to_string(),
         };
     }
-    if ops.iter().all(|op| matches!(op, Op::SaveNote { .. })) {
-        format!("Update {} notes", ops.len())
+    if ops
+        .iter()
+        .all(|op| matches!(op, Op::SaveNote { .. } | Op::SaveSettings { .. }))
+    {
+        let notes = ops
+            .iter()
+            .filter(|op| matches!(op, Op::SaveNote { .. }))
+            .count();
+        let settings = ops.iter().any(|op| matches!(op, Op::SaveSettings { .. }));
+        if notes == 0 {
+            "Update settings".to_string()
+        } else if settings {
+            format!(
+                "Update {} note{} and settings",
+                notes,
+                if notes == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("Update {} notes", notes)
+        }
     } else if meaningful
         .iter()
         .all(|op| matches!(op, Op::DeleteNote { .. }))

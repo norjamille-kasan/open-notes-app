@@ -7,7 +7,6 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use rune::prefs::Prefs;
 use rune::{Block, CloseResponse, Latest, Mark, QuitResponse, TextEdit, Tx, Waker};
 
 use crate::markdown;
@@ -119,7 +118,8 @@ pub struct State {
 
     // Persistence
     pub auto_save: bool,
-    prefs: Prefs,
+    settings_dirty: bool,
+    settings_rev: u64,
     pending_ops: Vec<Op>,
     pending_deletes: Vec<String>,
     pub dirty: bool,
@@ -131,6 +131,7 @@ pub struct State {
     inflight_notes: Vec<SentNote>,
     inflight_ops_len: usize,
     inflight_deletes_len: usize,
+    inflight_settings_rev: Option<u64>,
     sync_after_save: bool,
     pub syncing: bool,
     pub sync_error: Option<String>,
@@ -158,7 +159,8 @@ impl Default for State {
             dialog: None,
             next_id: 1,
             auto_save: true,
-            prefs: Prefs::memory(),
+            settings_dirty: false,
+            settings_rev: 0,
             pending_ops: Vec::new(),
             pending_deletes: Vec::new(),
             dirty: false,
@@ -170,6 +172,7 @@ impl Default for State {
             inflight_notes: Vec::new(),
             inflight_ops_len: 0,
             inflight_deletes_len: 0,
+            inflight_settings_rev: None,
             sync_after_save: false,
             syncing: false,
             sync_error: None,
@@ -349,6 +352,14 @@ impl State {
             return;
         }
         self.boot_started = true;
+        // Warm starts paint the local checkout right away, then sync with GitHub in the
+        // background. Cold starts show the splash until the initial clone finishes.
+        if let Some(data) = storage::local_snapshot() {
+            self.install_boot(data, false);
+            self.phase = Phase::Ready;
+            self.last_saved_ms = storage::now_ms();
+            self.syncing = true;
+        }
         self.boot.request((), |_| storage::boot());
     }
 
@@ -399,6 +410,9 @@ impl State {
         self.pending_ops.clear();
         self.pending_deletes.clear();
         self.collapsed.retain(|f| self.folders.contains(f));
+        self.auto_save = data.settings.auto_save;
+        self.settings_dirty = false;
+        self.inflight_settings_rev = None;
         self.dirty = false;
         self.save_due = None;
         self.save_error = None;
@@ -500,20 +514,14 @@ impl State {
     // Preferences
     // -----------------------------------------------------------------------
 
-    /// Load the persisted preference for automatic saving. Called once at startup.
-    pub fn load_prefs(&mut self) {
-        let prefs = Prefs::open("open-notes");
-        self.auto_save = prefs.get::<bool>("auto_save").unwrap_or(true);
-        self.prefs = prefs;
-    }
-
+    /// Flip auto-save; the setting is saved to `.open-notes.json` in the notes repository on the
+    /// next poll (and combined with a pending notes save when auto-save is being turned on).
     pub fn toggle_auto_save(&mut self) {
         self.auto_save = !self.auto_save;
         self.save_due = None;
-        if self.auto_save {
-            self.save_error = None;
-        }
-        let _ = self.prefs.set("auto_save", &self.auto_save);
+        self.save_error = None;
+        self.settings_dirty = true;
+        self.settings_rev = self.settings_rev.wrapping_add(1);
     }
 
     fn has_manual_unsaved(&self) -> bool {
@@ -611,8 +619,9 @@ impl State {
     }
 
     pub fn content_changed(&mut self, id: u64) {
+        // Only the word count updates live; snippets refresh on save so the notes list can stay
+        // memoized while typing.
         if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
-            note.snippet = snippet_of(&note.edit.text);
             note.words = word_count(&note.edit.text);
         }
         self.touch_note(id, true);
@@ -877,7 +886,8 @@ impl State {
         if !matches!(self.phase, Phase::Ready) {
             return true;
         }
-        if self.dirty && (!self.auto_save || self.save_error.is_some()) {
+        let unsaved = self.dirty || self.settings_dirty;
+        if unsaved && (!self.auto_save || self.save_error.is_some()) {
             if self.save_in_flight || self.saving {
                 self.after_save = Some(after);
                 return false;
@@ -885,9 +895,9 @@ impl State {
             self.open_unsaved_dialog(after, tx);
             return false;
         }
-        if self.save_in_flight || (self.auto_save && self.dirty) {
+        if self.save_in_flight || (self.auto_save && unsaved) {
             self.after_save = Some(after);
-            if !self.save_in_flight && !self.start_save() {
+            if !self.save_in_flight && !self.start_persist(true) {
                 self.after_save = None;
                 return true;
             }
@@ -1132,13 +1142,43 @@ impl State {
     }
 
     fn start_save(&mut self) -> bool {
+        self.start_persist(true)
+    }
+
+    /// Start a persistence job. With `include_notes` false only a pending settings change is
+    /// written, which lets manual-save mode persist the Auto-save switch without saving the note.
+    fn start_persist(&mut self, include_notes: bool) -> bool {
         if self.save_in_flight || !matches!(self.phase, Phase::Ready) {
             return false;
         }
         self.save_due = None;
-        let (ops, sent) = self.collect_save_ops();
+        let mut ops: Vec<Op> = Vec::new();
+        let mut sent = Vec::new();
+        let ops_len = if include_notes {
+            let (note_ops, note_sent) = self.collect_save_ops();
+            ops = note_ops;
+            sent = note_sent;
+            self.pending_ops.len()
+        } else {
+            0
+        };
+        let del_len = if include_notes {
+            self.pending_deletes.len()
+        } else {
+            0
+        };
+        let settings_sent = self.settings_dirty;
+        if settings_sent {
+            ops.push(Op::SaveSettings {
+                content: storage::settings_json(&storage::Settings {
+                    auto_save: self.auto_save,
+                }),
+            });
+        }
         if ops.is_empty() {
-            self.dirty = false;
+            if include_notes {
+                self.dirty = false;
+            }
             self.save_due = None;
             return false;
         }
@@ -1147,8 +1187,9 @@ impl State {
             name: "Open Notes".into(),
         });
         self.inflight_notes = sent;
-        self.inflight_ops_len = self.pending_ops.len();
-        self.inflight_deletes_len = self.pending_deletes.len();
+        self.inflight_ops_len = ops_len;
+        self.inflight_deletes_len = del_len;
+        self.inflight_settings_rev = settings_sent.then_some(self.settings_rev);
         self.save_in_flight = true;
         self.saving = true;
         self.save_error = None;
@@ -1178,6 +1219,7 @@ impl State {
         }
         if self.save_error.is_some()
             || self.dirty
+            || self.settings_dirty
             || !self.pending_ops.is_empty()
             || !self.pending_deletes.is_empty()
         {
@@ -1203,7 +1245,11 @@ impl State {
             self.save_error = None;
             self.dirty = true;
         }
-        if self.dirty || !self.pending_ops.is_empty() || !self.pending_deletes.is_empty() {
+        if self.dirty
+            || self.settings_dirty
+            || !self.pending_ops.is_empty()
+            || !self.pending_deletes.is_empty()
+        {
             self.sync_after_save = true;
             if !self.start_save() {
                 self.sync_after_save = false;
@@ -1229,6 +1275,7 @@ impl State {
         let sent = std::mem::take(&mut self.inflight_notes);
         let ops_len = std::mem::take(&mut self.inflight_ops_len);
         let del_len = std::mem::take(&mut self.inflight_deletes_len);
+        let settings_rev = self.inflight_settings_rev.take();
         match res {
             Ok(()) => {
                 self.save_error = None;
@@ -1241,12 +1288,19 @@ impl State {
                     let n = del_len.min(self.pending_deletes.len());
                     self.pending_deletes.drain(..n);
                 }
+                if let Some(rev) = settings_rev
+                    && self.settings_rev == rev
+                {
+                    self.settings_dirty = false;
+                }
                 for saved in sent {
                     if let Some(note) = self.notes.iter_mut().find(|n| n.id == saved.id) {
                         note.remote_path = Some(saved.path.clone());
                         if note.rev == saved.rev {
                             note.dirty = false;
                         }
+                        note.snippet = snippet_of(&note.edit.text);
+                        note.words = word_count(&note.edit.text);
                     } else {
                         // The note was deleted while this save was in flight; remove its file next.
                         if !self.pending_deletes.contains(&saved.path) {
@@ -1261,15 +1315,37 @@ impl State {
                 self.dirty =
                     notes_dirty || !self.pending_ops.is_empty() || !self.pending_deletes.is_empty();
                 self.save_due = None;
-                if !self.dirty && self.sync_after_save {
+                if !self.dirty
+                    && !self.settings_dirty
+                    && !self.save_in_flight
+                    && self.sync_after_save
+                {
                     self.sync_after_save = false;
                     self.begin_refresh_now();
                 }
                 if let Some(after) = self.after_save.take() {
-                    if matches!(self.dialog, Some(Dialog::Unsaved { .. })) {
-                        self.dialog = None;
+                    let leaving = matches!(after, AfterUnsaved::CloseWindow | AfterUnsaved::Quit);
+                    let more = self.dirty || self.settings_dirty;
+                    if leaving && more {
+                        if !self.auto_save || self.save_error.is_some() {
+                            self.dialog = None;
+                            self.open_unsaved_dialog(after, tx);
+                        } else {
+                            self.after_save = Some(after.clone());
+                            if !self.start_persist(true) {
+                                self.after_save = None;
+                                if matches!(self.dialog, Some(Dialog::Unsaved { .. })) {
+                                    self.dialog = None;
+                                }
+                                self.run_after(after, tx);
+                            }
+                        }
+                    } else {
+                        if matches!(self.dialog, Some(Dialog::Unsaved { .. })) {
+                            self.dialog = None;
+                        }
+                        self.run_after(after, tx);
                     }
-                    self.run_after(after, tx);
                 }
             }
             Err(err) => {
@@ -1292,6 +1368,7 @@ impl State {
         match res {
             Ok(data) => {
                 if self.dirty
+                    || self.settings_dirty
                     || self.save_in_flight
                     || !self.pending_ops.is_empty()
                     || !self.pending_deletes.is_empty()
@@ -1320,11 +1397,15 @@ impl State {
             "Saving…"
         } else if self.save_error.is_some() || self.sync_error.is_some() {
             "Sync issue"
-        } else if self.dirty {
+        } else if self.dirty || self.settings_dirty {
             "Unsaved changes"
         } else {
             "Synced"
         }
+    }
+
+    pub fn settings_dirty(&self) -> bool {
+        self.settings_dirty
     }
 
     pub fn repo_slug(&self) -> String {
@@ -1344,6 +1425,7 @@ impl State {
                 || (!self.saving
                     && !self.save_in_flight
                     && !self.syncing
+                    && !self.settings_dirty
                     && (!self.auto_save || !self.dirty)))
     }
 
@@ -1399,15 +1481,41 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
         match res {
             Ok(data) => {
-                s.install_boot(data, false);
-                s.phase = Phase::Ready;
-                s.last_saved_ms = storage::now_ms();
+                if matches!(s.phase, Phase::Ready) {
+                    // We already painted the local checkout. Replace it unless the user already
+                    // has edits; in that case remember to refresh after their next save.
+                    s.syncing = false;
+                    s.sync_error = None;
+                    if s.dirty
+                        || s.settings_dirty
+                        || s.save_in_flight
+                        || !s.pending_ops.is_empty()
+                        || !s.pending_deletes.is_empty()
+                    {
+                        s.account = Some(data.account);
+                        s.branch = data.branch;
+                        s.sync_after_save = true;
+                        s.last_saved_ms = storage::now_ms();
+                    } else {
+                        s.install_boot(data, true);
+                        s.last_saved_ms = storage::now_ms();
+                    }
+                } else {
+                    s.install_boot(data, false);
+                    s.phase = Phase::Ready;
+                    s.last_saved_ms = storage::now_ms();
+                }
             }
             Err(err) => {
-                s.phase = match err {
-                    StorageError::Auth(m) => Phase::Auth(m),
-                    other => Phase::Error(other.message().to_string()),
-                };
+                if matches!(s.phase, Phase::Ready) {
+                    s.syncing = false;
+                    s.sync_error = Some(err.message().to_string());
+                } else {
+                    s.phase = match err {
+                        StorageError::Auth(m) => Phase::Auth(m),
+                        other => Phase::Error(other.message().to_string()),
+                    };
+                }
             }
         }
     }
@@ -1420,6 +1528,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.finish_refresh(res);
     }
     if matches!(s.phase, Phase::Ready) {
+        if s.settings_dirty && !s.save_in_flight && s.save_error.is_none() {
+            let include_notes = s.auto_save && s.dirty;
+            if s.start_persist(include_notes) {
+                changed = true;
+            }
+        }
         if s.auto_save && s.dirty && !s.save_in_flight && s.save_error.is_none() {
             match s.save_due {
                 None => {

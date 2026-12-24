@@ -454,3 +454,31 @@ fn sync_color(s: &State, p: &crate::theme::Palette) -> Color {
         p.ok
     }
 }
+
+/// Hash everything the sidebar renders so typing or moving the caret in the editor can reuse
+/// the cached folder tree, search box, sync pill, and footer without rebuilding them.
+pub fn sidebar_version(s: &State, dark: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dark.hash(&mut h);
+    s.account
+        .as_ref()
+        .map(|a| (a.login.as_str(), a.name.as_str()))
+        .hash(&mut h);
+    s.syncing.hash(&mut h);
+    s.saving.hash(&mut h);
+    s.save_error.is_some().hash(&mut h);
+    s.sync_error.is_some().hash(&mut h);
+    s.dirty.hash(&mut h);
+    s.settings_dirty().hash(&mut h);
+    s.auto_save.hash(&mut h);
+    s.search.text.hash(&mut h);
+    s.selected_folder.hash(&mut h);
+    s.collapsed.hash(&mut h);
+    s.folders.hash(&mut h);
+    s.notes.len().hash(&mut h);
+    for note in &s.notes {
+        note.folder.hash(&mut h);
+    }
+    h.finish()
+}
