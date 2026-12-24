@@ -63,16 +63,7 @@ pub fn notes_column(s: &State, dark: bool, now: i64) -> El {
     } else {
         match &selected_folder {
             Some(f) if f.contains('/') => Some(folder_display(f)),
-            Some(_) => Some(format!(
-                "Folder · {} note{}",
-                visible.len(),
-                if visible.len() == 1 { "" } else { "s" }
-            )),
-            None => Some(format!(
-                "Everything in your notebook · {} note{}",
-                visible.len(),
-                if visible.len() == 1 { "" } else { "s" }
-            )),
+            _ => None,
         }
     };
 
@@ -121,8 +112,8 @@ pub fn notes_column(s: &State, dark: bool, now: i64) -> El {
         .w_full()
         .px(18.0)
         .pt(20.0)
-        .pb(10.0)
-        .gap(6.0)
+        .pb(8.0)
+        .gap(4.0)
         .child(title_row);
     if let Some(sub) = subtitle {
         header = header.child(text(sub).font(type_::SMALL).color(p.ink_faint).truncate());
@@ -136,7 +127,9 @@ pub fn notes_column(s: &State, dark: bool, now: i64) -> El {
         .focusable(true)
         .press_on_return()
         .cursor(Cursor::Pointer)
-        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .h(38.0)
         .px(12.0)
         .gap(8.0)
@@ -175,12 +168,8 @@ pub fn notes_column(s: &State, dark: bool, now: i64) -> El {
         .focusable(true)
         .press_on_return()
         .cursor(Cursor::Pointer)
-        .w_full()
-        .h(38.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .justify_between()
+        .size(38.0, 38.0)
+        .center()
         .radius(10.0)
         .fill(p.card)
         .border(1.0, p.line)
@@ -189,34 +178,16 @@ pub fn notes_column(s: &State, dark: bool, now: i64) -> El {
         .press_scale(0.985)
         .focus_ring(2.0, 2.0, p.accent)
         .on_press(|s: &mut State, tx: &mut Tx| s.new_secret_note(tx))
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(icon_path(LOCK, 15.0, p.accent))
-                .child(
-                    text("New secret note")
-                        .font(type_::LABEL_STRONG)
-                        .color(p.ink),
-                ),
-        )
-        .child(
-            text("Encrypted")
-                .font(type_::TINY)
-                .color(p.ink_soft)
-                .px(7.0)
-                .py(2.0)
-                .radius(999.0)
-                .fill(p.sheet),
-        );
+        .child(icon_path(LOCK, 16.0, p.accent));
 
-    let action_area = col()
-        .w_full()
-        .px(18.0)
-        .pb(10.0)
-        .gap(7.0)
-        .child(new_button)
-        .child(new_secret_button);
+    let action_area = col().w_full().px(18.0).pb(10.0).child(
+        row()
+            .w_full()
+            .gap(7.0)
+            .center_y()
+            .child(new_button)
+            .child(new_secret_button),
+    );
 
     let empty: Option<El> = if visible.is_empty() {
         if searching {
@@ -324,7 +295,7 @@ fn note_card(
     let title = note.display_title();
     let time = relative_time(note.updated_ms, now);
     let folder = note.folder.clone();
-    let title_color = if selected { p.accent } else { p.ink };
+    let title_color = p.ink;
     let mut title_row = row().w_full().gap(8.0).center_y();
     if note.secret {
         title_row = title_row.child(icon_path(
@@ -342,11 +313,11 @@ fn note_card(
                 .shrink()
                 .truncate(),
         )
-        .child(text(time).font(type_::TINY).color(if selected {
-            p.accent.alpha(0.85)
-        } else {
-            p.ink_faint
-        }));
+        .child(
+            text(time)
+                .font(type_::TINY)
+                .color(if selected { p.ink_soft } else { p.ink_faint }),
+        );
     let mut card = col()
         .key(format!("note-{id}"))
         .role("button")
@@ -358,25 +329,16 @@ fn note_card(
         .padding(12.0)
         .gap(5.0)
         .radius(12.0)
-        .fill(if selected {
-            p.accent_soft
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(if selected {
-            p.accent_soft
-        } else {
-            p.ink.alpha(0.045)
-        })
-        .press_fill(if selected {
-            p.accent.alpha(0.20)
-        } else {
-            p.ink.alpha(0.08)
-        })
+        .fill(if selected { p.card } else { Color::TRANSPARENT })
+        .hover_fill(if selected { p.card } else { p.ink.alpha(0.045) })
+        .press_fill(p.ink.alpha(0.08))
         .focus_ring(2.0, 1.0, p.accent)
         .on_press(move |s: &mut State, tx: &mut Tx| s.select_note(id, tx))
         .child(title_row);
-    if !note.snippet.is_empty() && !(note.secret && note.locked) {
+    if selected {
+        card = card.border_sides([2.5, 0.0, 0.0, 0.0], p.accent);
+    }
+    if !note.snippet.is_empty() && !note.secret {
         card = card.child(
             text(note.snippet.clone())
                 .font(type_::LIST_SNIPPET)
