@@ -3,6 +3,10 @@
 
 use rune::{Color, El, LineCap, Shape, canvas, hex};
 
+/// Global UI scale. The view lays out at `1.0 / UI_SCALE` points across the window, so lowering
+/// this shrinks text, cards, inputs, buttons and spacing together without touching their sizes.
+pub const UI_SCALE: f32 = 0.8;
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub bg: Color,

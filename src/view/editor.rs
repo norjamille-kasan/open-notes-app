@@ -56,7 +56,7 @@ fn empty_sheet(s: &State, p: &Palette) -> El {
         .key("sheet-inner")
         .w_full()
         .h_full()
-        .max_w(900.0)
+        .max_w(760.0)
         .self_center()
         .grow(1.0)
         .min_h(0.0);
@@ -307,7 +307,7 @@ fn note_sheet(s: &State, note: &Note, p: &Palette, now: i64) -> El {
         .key("sheet-inner")
         .w_full()
         .h_full()
-        .max_w(900.0)
+        .max_w(760.0)
         .self_center()
         .min_h(0.0)
         .child(header)

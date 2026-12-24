@@ -17,6 +17,7 @@ Notes stay as plain `.md` files and folders as directories in a private GitHub r
 - **Preview mode** for a read-only view of a note.
 - **Autosave to Git.** Edits settle for about a second, then become a commit and a push. Pending changes are flushed immediately on `Ctrl/⌘ + S`, on title submit, and before a manual sync. Conflicts with remote edits are reported in a banner without losing local work.
 - **Light and dark themes** that follow the system appearance.
+- **Compact scale.** The whole interface is rendered at 80% through `UI_SCALE` in `src/theme.rs`, so text, cards, inputs, and buttons stay dense. Change that constant to taste (for example `0.85` for larger or `0.75` for smaller).
 - **Keyboard shortcuts:** `Ctrl/⌘ N` new note, `Ctrl/⌘ F` search, `Ctrl/⌘ S` save now, `Ctrl/⌘ E` toggle preview.
 
 ![Open Notes in dark mode](assets/screenshot-dark.png)
