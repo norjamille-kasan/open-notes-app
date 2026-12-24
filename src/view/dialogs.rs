@@ -4,7 +4,7 @@ use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text, text_in
 
 use crate::state::{AfterUnsaved, Dialog, State};
 use crate::theme::Palette;
-use crate::theme::{ALERT, CHECK, FOLDER, NOTE, PENCIL, TRASH, icon_path, palette, type_};
+use crate::theme::{ALERT, CHECK, FOLDER, LOCK, NOTE, PENCIL, TRASH, icon_path, palette, type_};
 use crate::view::widgets::{danger_button, dialog_input_style, ghost_button, primary_button};
 
 const INPUT: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
@@ -34,6 +34,15 @@ pub fn dialog(s: &State, dark: bool) -> El {
             saving,
             error,
         } => unsaved(after, *saving, error.as_deref(), p),
+        Dialog::UnlockSecret {
+            passphrase, error, ..
+        } => unlock_secret(passphrase, error.as_deref(), p),
+        Dialog::CreateSecretPassphrase {
+            passphrase,
+            confirm,
+            error,
+            ..
+        } => create_secret_passphrase(passphrase, confirm, error.as_deref(), p),
     };
     el().key("dialog-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -465,11 +474,120 @@ fn link(s: &State, url: &rune::TextEdit, error: Option<&str>, p: Palette) -> El 
     ))
 }
 
+fn unlock_secret(passphrase: &rune::TextEdit, error: Option<&str>, p: Palette) -> El {
+    let mut c = card("dialog-unlock-secret", p).child(header(
+        LOCK,
+        "Unlock secret notes",
+        Some(
+            "Enter your passphrase to decrypt your secret notes for this session. It stays encrypted on disk and GitHub."
+                .into(),
+        ),
+        false,
+        p,
+    ));
+    c = c.child(dialog_input_style(
+        text_input(passphrase, INPUT)
+            .key("secret-passphrase")
+            .label("Passphrase")
+            .placeholder("Passphrase", p.ink_faint)
+            .secure()
+            .autofocus()
+            .w_full()
+            .on_edit_opt(|s: &mut State| match s.dialog.as_mut() {
+                Some(Dialog::UnlockSecret { passphrase, .. }) => Some(passphrase),
+                _ => None,
+            })
+            .on_submit(|s: &mut State, tx: &mut rune::Tx| s.submit_unlock_secret(tx)),
+        p,
+    ));
+    if let Some(err) = error_line(error, p) {
+        c = c.child(err);
+    }
+    c.child(footer(
+        cancel_button(p),
+        vec![primary_button(
+            "dialog-submit",
+            "Unlock",
+            p,
+            |s: &mut State, tx: &mut rune::Tx| s.submit_unlock_secret(tx),
+        )],
+        p,
+    ))
+}
+
+fn create_secret_passphrase(
+    passphrase: &rune::TextEdit,
+    confirm: &rune::TextEdit,
+    error: Option<&str>,
+    p: Palette,
+) -> El {
+    let mut c = card("dialog-create-secret-passphrase", p).child(header(
+        LOCK,
+        "Create passphrase",
+        Some(
+            "AES-256 encryption protects your secret notes with this passphrase. It is never saved to disk or GitHub, and there is no recovery if you forget it."
+                .into(),
+        ),
+        false,
+        p,
+    ));
+    c = c
+        .child(dialog_input_style(
+            text_input(passphrase, INPUT)
+                .key("secret-passphrase")
+                .label("Passphrase")
+                .placeholder("At least 8 characters", p.ink_faint)
+                .secure()
+                .autofocus()
+                .select_all_on_focus(true)
+                .w_full()
+                .on_edit_opt(|s: &mut State| match s.dialog.as_mut() {
+                    Some(Dialog::CreateSecretPassphrase { passphrase, .. }) => Some(passphrase),
+                    _ => None,
+                })
+                .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+                    s.submit_create_secret_passphrase(tx)
+                }),
+            p,
+        ))
+        .child(dialog_input_style(
+            text_input(confirm, INPUT)
+                .key("secret-confirm")
+                .label("Confirm passphrase")
+                .placeholder("Repeat passphrase", p.ink_faint)
+                .secure()
+                .select_all_on_focus(true)
+                .w_full()
+                .on_edit_opt(|s: &mut State| match s.dialog.as_mut() {
+                    Some(Dialog::CreateSecretPassphrase { confirm, .. }) => Some(confirm),
+                    _ => None,
+                })
+                .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+                    s.submit_create_secret_passphrase(tx)
+                }),
+            p,
+        ));
+    if let Some(err) = error_line(error, p) {
+        c = c.child(err);
+    }
+    c.child(footer(
+        cancel_button(p),
+        vec![primary_button(
+            "dialog-submit",
+            "Create passphrase",
+            p,
+            |s: &mut State, tx: &mut rune::Tx| s.submit_create_secret_passphrase(tx),
+        )],
+        p,
+    ))
+}
+
 fn action_verb(after: &AfterUnsaved) -> &'static str {
     match after {
         AfterUnsaved::SelectNote(_) => "opening another note",
         AfterUnsaved::SelectFolder(_) => "switching folders",
         AfterUnsaved::NewNote => "creating a new note",
+        AfterUnsaved::NewSecretNote => "creating a new secret note",
         AfterUnsaved::CloseWindow => "closing the window",
         AfterUnsaved::Quit => "quitting",
     }
@@ -517,6 +635,7 @@ fn unsaved(after: &AfterUnsaved, saving: bool, error: Option<&str>, p: Palette) 
         AfterUnsaved::SelectNote(_) => "Save & open",
         AfterUnsaved::SelectFolder(_) => "Save & switch",
         AfterUnsaved::NewNote => "Save & create",
+        AfterUnsaved::NewSecretNote => "Save & create",
         AfterUnsaved::CloseWindow => "Save & close",
         AfterUnsaved::Quit => "Save & quit",
     };

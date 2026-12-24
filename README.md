@@ -13,8 +13,9 @@ Notes stay as plain `.md` files and folders as directories in a private GitHub r
 - **Detects your GitHub sign-in** through the GitHub CLI (`gh`). On first launch it finds the signed-in account, creates the private `open-notes` repository, adds starter notes and settings, and pushes them. On later launches it paints the local checkout on the first frame and syncs with GitHub in the background.
 - **Rich text editor.** A calm paper sheet with a formatting toolbar for headings, bold, italic, underline, strikethrough, quotes, bullet and numbered lists, code blocks, and links. `Ctrl/⌘ + B`, `I`, and `U` work from the keyboard, and `Enter` starts a new paragraph.
 - **Folders that are real directories.** Create folders and subfolders, rename or delete them, and move notes between them. Empty folders are kept in Git with a `.gitkeep` file.
-- **Search** across titles and note bodies.
+- **Search** across titles and note bodies (locked secret notes are excluded).
 - **Preview mode** for a read-only view of a note.
+- **Client-side encrypted secret notes.** Press **New secret note** to store sensitive text (env vars, credentials) in a secret note. Each secret note is sealed with AES-256-GCM under a key derived from your passphrase with Argon2id (fresh random nonce per seal), and only the encrypted envelope text is committed to GitHub. The passphrase is never saved to disk, `.open-notes.json`, notes, or logs; unlocking decrypts every secret note for the current session, and **Lock secrets** in the editor header drops the key and clears the decrypted text. There is no passphrase recovery. Secret filenames are opaque random names under `Secrets/` and never contain the title, and commit messages say "secret note" instead of the title.
 - **Auto-save toggle.** Auto-save is on by default: edits settle for about a second, then become a commit and a push. Turn it off with the switch above the account row in the sidebar to work in manual-save mode.
 - **Manual save when auto-save is off.** A Save button appears in the editor footer and `Ctrl/⌘ + S` saves immediately. Switching notes or folders, creating a note, closing the window, or quitting with unsaved changes opens an "Unsaved changes" prompt: Cancel, Save & continue, and for closing a Discard & close/quit option. The preference lives in `.open-notes.json` at the repository root, so it follows you to every machine.
 - **Safe sync.** Pending changes are flushed on title submit and before a manual sync. Conflicts with remote edits are reported in a banner without losing local work.
@@ -81,13 +82,16 @@ open-notes/
     Reading list.md
     Projects/
       Open Notes.md
+  Secrets/
+    4f1c9a7d2e8b6031.secret
 ```
 
 - One note is one `.md` file. The file name (without `.md`) is the note title; body formatting is stored as Markdown.
+- A secret note is one opaque `Secrets/<16 random hex>.secret` file containing a plain-text envelope (`open-notes-secret-v1`, Argon2id parameters `m=19456,t=2,p=1`, salt, nonce, and base64 AES-256-GCM ciphertext). The encrypted plaintext is the title line, a newline, and the Markdown body; the passphrase is only held in memory while unlocked and is never written to the repository. `Secrets/` is a normal folder in Git and can be renamed, and deleting a secret note deletes its file like any other note.
 - `.open-notes.json` is a hidden settings file in the repository (`{"version": 1, "auto_save": true}`). Toggling Auto-save commits and pushes it like a note, so the setting is shared by every machine. Older repositories get the file on their next launch.
 - Rich-text marks map to Markdown (`**bold**`, `_italic_`, `<u>underline</u>`, `~~strike~~`, `` `code` ``, links, `#` headings, `>` quotes, lists, and fenced code blocks). Underline uses inline HTML because Markdown has no native underline.
-- A save writes changed files, removes renamed or deleted paths, commits with the GitHub account as author, rebases onto `origin/<default-branch>` if another machine pushed, and pushes.
-- A GitHub save is readable and editable anywhere, including directly on GitHub.
+- A save writes changed files, removes renamed or deleted paths, commits with the GitHub account as author, rebases onto `origin/<default-branch>` if another machine pushed, and pushes. Secret notes keep their opaque path when the title changes; commit messages for them use the generic "secret note" label so encrypted titles never leak into history.
+- A GitHub save is readable and editable anywhere, including directly on GitHub. Secret note envelopes are readable as ciphertext only.
 
 ## Speed
 
@@ -108,7 +112,7 @@ Measured in this repo with the ignored typing benchmark (`cargo test bench_typin
 cargo test
 ```
 
-The tests cover Markdown round-tripping with Rune's rich-text model, title and folder sanitization, search and folder filtering, save-operation planning, folder and note moves, auto-save and unsaved-change prompts, settings JSON storage, local snapshot loading, and Git persistence against a local bare remote (including rebase onto a remote edit from another clone).
+The tests cover Markdown round-tripping with Rune's rich-text model, title and folder sanitization, search and folder filtering, save-operation planning, folder and note moves, auto-save and unsaved-change prompts, settings JSON storage, local snapshot loading, secret-note encryption/decryption and locked-vault behavior, and Git persistence against a local bare remote (including rebase onto a remote edit from another clone).
 
 Headless snapshots (no display server needed):
 
@@ -117,7 +121,7 @@ cargo run -- --scene ready --theme light --snap target/ready-light.png
 cargo run -- --scene ready --theme dark --snap target/ready-dark.png
 ```
 
-Other scenes: `preview`, `dialog`, `new-folder`, `link`, `manual`, `manual-dirty`, `unsaved`, `empty`, `welcome`, `error`, `loading`.
+Other scenes: `preview`, `dialog`, `new-folder`, `link`, `manual`, `manual-dirty`, `unsaved`, `secret`, `unlock`, `empty`, `welcome`, `error`, `loading`.
 `scripts/e2e.json` is a scripted input run (new note, type title and body) used with a temporary
 bare remote and `OPEN_NOTES_DIR`.
 
@@ -129,5 +133,6 @@ bare remote and `OPEN_NOTES_DIR`.
 | `src/state.rs` | Notes, folders, dialogs, autosave debounce, sync state machine |
 | `src/storage.rs` | GitHub account detection, repo setup, checkout, pull/rebase/commit/push |
 | `src/markdown.rs` | Rich `TextEdit` ⟷ Markdown conversion |
+| `src/secret.rs` | Argon2id + AES-256-GCM secret-note envelope encryption |
 | `src/theme.rs` | Palettes, type scale, line icons |
 | `src/view.rs` and `src/view/*` | Sidebar, note list, editor sheet, dialogs, onboarding, widgets |

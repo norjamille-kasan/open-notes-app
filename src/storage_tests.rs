@@ -109,15 +109,114 @@ fn load_tree_skips_hidden_files_and_non_markdown() {
     fs::create_dir_all(root.join(".git")).unwrap();
     fs::write(root.join(".git").join("config"), "x").unwrap();
     fs::write(root.join(".secret.md"), "hidden").unwrap();
+    fs::write(root.join(".hidden.secret"), "hidden").unwrap();
     fs::create_dir_all(root.join("Notes")).unwrap();
     fs::write(root.join("Notes").join("a.md"), "alpha").unwrap();
     fs::write(root.join("Notes").join("b.txt"), "text").unwrap();
     fs::write(root.join("README.MD"), "caps").unwrap();
+    fs::create_dir_all(root.join("Secrets")).unwrap();
+    fs::write(root.join("Secrets").join("abc123.secret"), "envelope").unwrap();
     let (files, folders) = load_tree(root).unwrap();
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    assert_eq!(paths, vec!["Notes/a.md", "README.MD"]);
-    assert_eq!(folders, vec!["Notes".to_string()]);
+    assert_eq!(
+        paths,
+        vec!["Notes/a.md", "README.MD", "Secrets/abc123.secret"]
+    );
+    assert_eq!(folders, vec!["Notes".to_string(), "Secrets".to_string()]);
     assert!(!folders.iter().any(|f| f.starts_with(".git")));
+}
+
+#[test]
+fn apply_ops_and_load_tree_roundtrip_secret_files() {
+    let t = TempDir::new("secret-ops");
+    let root = t.path();
+    let envelope = "open-notes-secret-v1\nkdf=argon2id\nm=19456,t=2,p=1\nsalt=AAAA\nnonce=BBBB\nciphertext=CCCC";
+    apply_ops(
+        root,
+        &[
+            Op::CreateFolder {
+                path: "Secrets".into(),
+            },
+            Op::SaveNote {
+                old_path: None,
+                new_path: "Secrets/0123456789abcdef.secret".into(),
+                content: envelope.into(),
+            },
+        ],
+    )
+    .unwrap();
+    let path = root.join("Secrets").join("0123456789abcdef.secret");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{envelope}\n"),
+        "envelope text is written unchanged with a trailing newline"
+    );
+    let (files, folders) = load_tree(root).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "Secrets/0123456789abcdef.secret");
+    assert!(files[0].content.starts_with("open-notes-secret-v1\n"));
+    assert!(folders.contains(&"Secrets".to_string()));
+
+    // Moving between folders keeps the opaque filename and updates the file.
+    apply_ops(
+        root,
+        &[Op::SaveNote {
+            old_path: Some("Secrets/0123456789abcdef.secret".into()),
+            new_path: "Archive/0123456789abcdef.secret".into(),
+            content: format!("{envelope}\n"),
+        }],
+    )
+    .unwrap();
+    assert!(!path.exists());
+    assert!(root.join("Archive/0123456789abcdef.secret").is_file());
+    let (files, folders) = load_tree(root).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "Archive/0123456789abcdef.secret");
+    assert!(folders.contains(&"Archive".to_string()));
+    assert!(folders.contains(&"Secrets".to_string()));
+
+    apply_ops(
+        root,
+        &[Op::DeleteNote {
+            path: "Archive/0123456789abcdef.secret".into(),
+        }],
+    )
+    .unwrap();
+    assert!(!root.join("Archive/0123456789abcdef.secret").exists());
+    assert!(load_tree(root).unwrap().0.is_empty());
+}
+
+#[test]
+fn secret_note_commit_messages_never_leak_titles() {
+    let save = |old: Option<&str>, new: &str| Op::SaveNote {
+        old_path: old.map(str::to_string),
+        new_path: new.into(),
+        content: "open-notes-secret-v1\ntitle=Payroll password\n".into(),
+    };
+    assert_eq!(
+        commit_message(&[save(None, "Secrets/0123.secret")]),
+        "Add secret note"
+    );
+    assert_eq!(
+        commit_message(&[save(Some("Secrets/0123.secret"), "Secrets/0123.secret")]),
+        "Update secret note"
+    );
+    assert_eq!(
+        commit_message(&[Op::DeleteNote {
+            path: "Secrets/0123.secret".into()
+        }]),
+        "Delete secret note"
+    );
+    assert_eq!(
+        commit_message(&[save(Some("Secrets/0123.secret"), "Archive/0123.secret")]),
+        "Move secret note to Archive"
+    );
+    assert_eq!(
+        commit_message(&[save(Some("Secrets/0123.secret"), "Secrets/4567.secret")]),
+        "Update secret note"
+    );
+    let msg = commit_message(&[save(None, "Secrets/9999.secret")]);
+    assert!(!msg.contains("Payroll"));
 }
 
 #[test]

@@ -186,6 +186,9 @@ fn unique_paths_append_a_counter_on_collision() {
             updated_ms: 0,
             dirty: true,
             rev: 1,
+            secret: false,
+            locked: false,
+            secret_raw: String::new(),
         };
         s.notes.push(note);
     };
@@ -251,6 +254,9 @@ fn a_new_note_is_created_in_the_selected_folder_with_an_untaken_name() {
         updated_ms: 0,
         dirty: true,
         rev: 1,
+        secret: false,
+        locked: false,
+        secret_raw: String::new(),
     });
     assert_eq!(
         unique_path_in(&s.notes, "Ideas", "Untitled", None),
@@ -573,6 +579,444 @@ fn boot_install_adopts_settings_from_the_repository() {
     s.install_boot(data, false);
     assert!(!s.auto_save);
     assert!(!s.settings_dirty);
+}
+
+fn persist_clean(s: &mut State) {
+    let (_ops, sent) = s.collect_save_ops();
+    for saved in sent {
+        if let Some(note) = s.notes.iter_mut().find(|n| n.id == saved.id) {
+            note.remote_path = Some(saved.path);
+            note.dirty = false;
+            note.snippet = snippet_of(&note.edit.text);
+            note.words = word_count(&note.edit.text);
+        }
+    }
+    s.dirty = false;
+    s.pending_ops.clear();
+    s.pending_deletes.clear();
+}
+
+fn create_secret_state(passphrase: &str) -> (State, u64) {
+    let mut s = State::demo();
+    let mut tx = Tx::default();
+    s.new_secret_note(&mut tx);
+    match &mut s.dialog {
+        Some(Dialog::CreateSecretPassphrase {
+            passphrase: first,
+            confirm,
+            ..
+        }) => {
+            first.replace_text(passphrase);
+            confirm.replace_text(passphrase);
+        }
+        _ => panic!("expected create passphrase dialog"),
+    }
+    s.submit_create_secret_passphrase(&mut tx);
+    let id = s.selected_note.expect("new secret note selected");
+    (s, id)
+}
+
+fn edit_secret(s: &mut State, id: u64, title: &str, body: &str) {
+    if let Some(note) = s.notes.iter_mut().find(|n| n.id == id) {
+        note.title.replace_text(title);
+        note.edit = markdown::from_markdown(body);
+    }
+    s.title_changed(id);
+    s.content_changed(id);
+}
+
+fn fill_unlock(s: &mut State, passphrase: &str) {
+    match &mut s.dialog {
+        Some(Dialog::UnlockSecret {
+            passphrase: field, ..
+        }) => {
+            field.replace_text(passphrase);
+        }
+        _ => panic!("expected unlock dialog"),
+    }
+}
+
+#[test]
+fn creating_secret_notes_validates_passphrase_and_uses_opaque_paths() {
+    let mut s = State::demo();
+    let mut tx = Tx::default();
+    let before = s.notes.len();
+
+    s.new_secret_note(&mut tx);
+    assert_eq!(s.notes.len(), before);
+    match &s.dialog {
+        Some(Dialog::CreateSecretPassphrase {
+            action: SecretAction::NewSecretNote,
+            ..
+        }) => {}
+        _ => panic!("expected create passphrase dialog"),
+    }
+
+    // Too short.
+    match &mut s.dialog {
+        Some(Dialog::CreateSecretPassphrase {
+            passphrase,
+            confirm,
+            ..
+        }) => {
+            passphrase.replace_text("short");
+            confirm.replace_text("short");
+        }
+        _ => unreachable!(),
+    }
+    s.submit_create_secret_passphrase(&mut tx);
+    match &s.dialog {
+        Some(Dialog::CreateSecretPassphrase { error, .. }) => {
+            assert!(error.as_deref().unwrap().contains("8"));
+        }
+        _ => panic!("short passphrase should keep dialog open"),
+    }
+    assert!(s.secret_key.is_none());
+    assert_eq!(s.notes.len(), before);
+
+    // Mismatch.
+    match &mut s.dialog {
+        Some(Dialog::CreateSecretPassphrase {
+            passphrase,
+            confirm,
+            ..
+        }) => {
+            passphrase.replace_text("long enough");
+            confirm.replace_text("different one");
+        }
+        _ => unreachable!(),
+    }
+    s.submit_create_secret_passphrase(&mut tx);
+    match &s.dialog {
+        Some(Dialog::CreateSecretPassphrase { error, .. }) => {
+            assert!(error.is_some());
+        }
+        _ => panic!("mismatched passphrase should keep dialog open"),
+    }
+    assert!(s.secret_key.is_none());
+
+    // Valid.
+    match &mut s.dialog {
+        Some(Dialog::CreateSecretPassphrase {
+            passphrase,
+            confirm,
+            ..
+        }) => {
+            passphrase.replace_text("long enough");
+            confirm.replace_text("long enough");
+        }
+        _ => unreachable!(),
+    }
+    s.submit_create_secret_passphrase(&mut tx);
+    assert!(s.dialog.is_none());
+    assert!(s.secret_key.is_some());
+    assert_eq!(s.notes.len(), before + 1);
+    let id = s.selected_note.unwrap();
+    let note = s.note(id).unwrap();
+    assert!(note.secret && !note.locked && note.dirty);
+    assert_eq!(note.folder, "Secrets");
+    assert!(s.folders.contains("Secrets"));
+    assert_eq!(s.selected_folder.as_deref(), Some("Secrets"));
+    assert!(s.search.text.is_empty());
+    assert!(note.path.starts_with("Secrets/"));
+    assert!(note.path.ends_with(".secret"));
+    assert!(!note.path.contains("Untitled"));
+    assert!(!note.path.contains("secret note"));
+    assert_eq!(note.display_title(), "Untitled");
+    assert!(note.secret_raw.is_empty());
+
+    // With the vault unlocked, a second secret note is created directly.
+    s.new_secret_note(&mut tx);
+    assert!(s.dialog.is_none());
+    assert_eq!(s.notes.len(), before + 2);
+    let id2 = s.selected_note.unwrap();
+    assert_ne!(s.note(id).unwrap().path, s.note(id2).unwrap().path);
+    assert!(s.note(id2).unwrap().secret);
+}
+
+#[test]
+fn saving_a_secret_note_encrypts_content_and_never_renames_it_by_title() {
+    let (mut s, id) = create_secret_state("correct horse battery");
+    edit_secret(&mut s, id, "Database password", "hunter2 **secret** body");
+    let path = s.note(id).unwrap().path.clone();
+
+    let (ops, _sent) = s.collect_save_ops();
+    let save = ops
+        .iter()
+        .find_map(|op| match op {
+            Op::SaveNote {
+                old_path,
+                new_path,
+                content,
+            } if new_path == &path => Some((old_path.clone(), content.clone())),
+            _ => None,
+        })
+        .expect("secret note saved");
+    assert_eq!(save.0, None);
+    assert!(save.1.starts_with("open-notes-secret-v1\n"));
+    assert!(!save.1.contains("Database password"));
+    assert!(!save.1.contains("hunter2"));
+    assert_eq!(s.note(id).unwrap().secret_raw, save.1);
+    let key = s.secret_key.as_ref().unwrap();
+    let (title, body) = crate::secret::open(key, &save.1).unwrap();
+    assert_eq!(title, "Database password");
+    assert!(body.contains("hunter2 **secret** body"));
+    assert_eq!(crate::storage::commit_message(&ops), "Add secret note");
+
+    persist_clean(&mut s);
+    edit_secret(
+        &mut s,
+        id,
+        "Renamed secret title",
+        "hunter2 **secret** body",
+    );
+    let (ops, _) = s.collect_save_ops();
+    let (old_path, new_path, content) = ops
+        .iter()
+        .find_map(|op| match op {
+            Op::SaveNote {
+                old_path,
+                new_path,
+                content,
+            } if new_path == &path => Some((old_path.clone(), new_path.clone(), content.clone())),
+            _ => None,
+        })
+        .expect("renamed secret note saved in place");
+    assert_eq!(old_path.as_deref(), Some(path.as_str()));
+    assert_eq!(new_path, path);
+    assert!(!new_path.contains("Renamed"));
+    assert_eq!(s.note(id).unwrap().path, path);
+    assert!(!content.contains("Renamed secret title"));
+    let msg = crate::storage::commit_message(&ops);
+    assert_eq!(msg, "Update secret note");
+    assert!(!msg.contains("Renamed"));
+    assert!(!msg.contains("Database"));
+}
+
+#[test]
+fn locking_clears_plaintext_and_guards_dirty_secrets() {
+    // A dirty secret note refuses to lock so edits are never silently lost.
+    let (mut s, id) = create_secret_state("correct horse battery");
+    edit_secret(&mut s, id, "Unsaved private title", "Unsaved private body");
+    assert!(!s.lock_secrets());
+    assert!(s.secret_key.is_some());
+    let note = s.note(id).unwrap();
+    assert!(!note.locked);
+    assert_eq!(note.title.text, "Unsaved private title");
+    assert!(note.edit.text.contains("Unsaved private body"));
+
+    // Once saved, locking drops the key and clears every decrypted field.
+    persist_clean(&mut s);
+    assert!(s.lock_secrets());
+    assert!(s.secret_key.is_none());
+    let note = s.note(id).unwrap();
+    assert!(note.secret && note.locked);
+    assert!(note.title.text.is_empty());
+    assert!(note.edit.text.is_empty());
+    assert!(note.snippet.is_empty());
+    assert_eq!(note.words, 0);
+    assert_eq!(note.display_title(), "Locked secret");
+    assert!(!note.dirty);
+    assert!(note.secret_raw.starts_with("open-notes-secret-v1\n"));
+    assert!(!note.secret_raw.contains("Unsaved private title"));
+
+    // Locked notes are hidden from search and displayed generically.
+    s.selected_folder = None;
+    s.search.replace_text("");
+    assert!(s.visible_notes().iter().any(|n| n.id == id));
+    s.search.replace_text("Unsaved private title");
+    assert!(!s.visible_notes().iter().any(|n| n.id == id));
+    s.search.replace_text("Unsaved private body");
+    assert!(!s.visible_notes().iter().any(|n| n.id == id));
+    s.search.replace_text("Locked");
+    assert!(!s.visible_notes().iter().any(|n| n.id == id));
+
+    // Locked notes are never saved or marked dirty.
+    let (ops, sent) = s.collect_save_ops();
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op, Op::SaveNote { new_path, .. } if new_path.ends_with(".secret")))
+    );
+    assert!(sent.is_empty());
+    assert!(!s.note(id).unwrap().dirty);
+}
+
+#[test]
+fn unlock_wrong_passphrase_keeps_vault_locked_and_right_one_decrypts_all() {
+    let passphrase = "correct horse battery";
+    let (mut s, id1) = create_secret_state(passphrase);
+    edit_secret(&mut s, id1, "API keys", "TOKEN=abc\n\n- staging");
+    persist_clean(&mut s);
+
+    let mut tx = Tx::default();
+    s.new_secret_note(&mut tx);
+    let id2 = s.selected_note.unwrap();
+    edit_secret(&mut s, id2, "Second secret", "DB_PASSWORD=xyz");
+    persist_clean(&mut s);
+
+    assert!(s.lock_secrets());
+    assert!(s.secret_key.is_none());
+    assert!(s.note(id1).unwrap().locked);
+    assert!(s.note(id2).unwrap().locked);
+
+    s.selected_note = Some(id1);
+    s.open_unlock_secret_dialog(id1);
+    match &s.dialog {
+        Some(Dialog::UnlockSecret {
+            action: SecretAction::OpenNote(id),
+            ..
+        }) => assert_eq!(*id, id1),
+        _ => panic!("expected unlock dialog"),
+    }
+
+    fill_unlock(&mut s, "wrong passphrase");
+    s.submit_unlock_secret(&mut tx);
+    match &s.dialog {
+        Some(Dialog::UnlockSecret {
+            action: SecretAction::OpenNote(id),
+            passphrase,
+            error,
+        }) => {
+            assert_eq!(*id, id1);
+            assert!(
+                passphrase.text.is_empty(),
+                "passphrase cleared after failure"
+            );
+            assert!(
+                error
+                    .as_deref()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains("passphrase")
+            );
+        }
+        _ => panic!("wrong passphrase should keep the unlock dialog open"),
+    }
+    assert!(s.secret_key.is_none());
+    assert!(s.note(id1).unwrap().locked);
+    assert!(s.note(id1).unwrap().title.text.is_empty());
+
+    // Correct passphrase decrypts every secret note and opens the target.
+    fill_unlock(&mut s, passphrase);
+    s.submit_unlock_secret(&mut tx);
+    assert!(s.dialog.is_none());
+    assert!(s.secret_key.is_some());
+    let first = s.note(id1).unwrap();
+    let second = s.note(id2).unwrap();
+    assert!(!first.locked && !second.locked);
+    assert_eq!(first.title.text, "API keys");
+    assert!(first.edit.text.contains("TOKEN=abc"));
+    assert!(!first.snippet.is_empty());
+    assert!(first.words > 0);
+    assert_eq!(second.title.text, "Second secret");
+    assert!(second.edit.text.contains("DB_PASSWORD=xyz"));
+    assert_eq!(s.selected_note, Some(id1));
+
+    // Lock again; New secret note asks for the passphrase and creates on success.
+    persist_clean(&mut s);
+    assert!(s.lock_secrets());
+    s.new_secret_note(&mut tx);
+    match &s.dialog {
+        Some(Dialog::UnlockSecret {
+            action: SecretAction::NewSecretNote,
+            ..
+        }) => {}
+        _ => panic!("expected unlock dialog for a new secret note"),
+    }
+    fill_unlock(&mut s, passphrase);
+    s.submit_unlock_secret(&mut tx);
+    assert!(s.dialog.is_none());
+    assert!(s.secret_key.is_some());
+    let id3 = s.selected_note.unwrap();
+    assert_ne!(id3, id1);
+    assert_ne!(id3, id2);
+    assert!(s.note(id3).unwrap().secret && !s.note(id3).unwrap().locked);
+}
+
+#[test]
+fn malformed_secret_note_reports_damage_and_stays_locked() {
+    let (mut s, id) = create_secret_state("correct horse battery");
+    persist_clean(&mut s);
+    assert!(s.lock_secrets());
+    s.notes.iter_mut().find(|n| n.id == id).unwrap().secret_raw = "not-a-valid-envelope\n".into();
+    s.open_unlock_secret_dialog(id);
+    fill_unlock(&mut s, "correct horse battery");
+    let mut tx = Tx::default();
+    s.submit_unlock_secret(&mut tx);
+    match &s.dialog {
+        Some(Dialog::UnlockSecret { error, .. }) => {
+            assert!(error.as_deref().unwrap().to_lowercase().contains("damaged"));
+        }
+        _ => panic!("malformed envelope should keep dialog open"),
+    }
+    assert!(s.secret_key.is_none());
+    assert!(s.note(id).unwrap().locked);
+}
+
+#[test]
+fn manual_save_prompts_before_creating_a_secret_note() {
+    let mut s = State::demo();
+    let mut tx = Tx::default();
+    s.auto_save = false;
+    let selected = s.selected_note.unwrap();
+    s.content_changed(selected);
+    let before = s.notes.len();
+    s.new_secret_note(&mut tx);
+    assert_eq!(s.notes.len(), before);
+    match &s.dialog {
+        Some(Dialog::Unsaved {
+            after: AfterUnsaved::NewSecretNote,
+            ..
+        }) => {}
+        _ => panic!("expected unsaved prompt for a new secret note"),
+    }
+}
+
+#[test]
+fn boot_install_decrypts_secret_notes_when_unlocked_and_locks_them_otherwise() {
+    use crate::storage::{Account, BootData, Settings};
+    let key = crate::secret::create_key("boot passphrase").unwrap();
+    let envelope =
+        crate::secret::seal(&key, "Recovered title", "Recovered body\n\n- item").unwrap();
+    let data = BootData {
+        account: Account {
+            login: "tester".into(),
+            name: "Test Er".into(),
+        },
+        files: vec![FileData {
+            path: "Secrets/0123456789abcdef.secret".into(),
+            content: envelope.clone(),
+            modified_ms: 1234,
+        }],
+        folders: vec!["Secrets".into()],
+        branch: "main".into(),
+        repo_dir: std::path::PathBuf::from("/tmp/open-notes-test"),
+        settings: Settings::default(),
+    };
+
+    let mut unlocked = State::demo();
+    unlocked.secret_key = Some(key);
+    unlocked.install_boot(data.clone(), false);
+    let note = unlocked.notes.iter().find(|n| n.secret).unwrap();
+    assert!(!note.locked);
+    assert_eq!(note.display_title(), "Recovered title");
+    assert!(note.title.text == "Recovered title");
+    assert!(note.edit.text.contains("Recovered body"));
+    assert!(note.snippet.contains("Recovered body"));
+    assert!(note.words > 0);
+    assert!(!note.dirty);
+    assert_eq!(note.secret_raw, envelope);
+
+    let mut locked = State::demo();
+    locked.install_boot(data, false);
+    let note = locked.notes.iter().find(|n| n.secret).unwrap();
+    assert!(note.locked);
+    assert_eq!(note.display_title(), "Locked secret");
+    assert!(note.title.text.is_empty());
+    assert!(note.edit.text.is_empty());
+    assert!(note.snippet.is_empty());
+    assert_eq!(note.words, 0);
+    assert!(!note.dirty);
 }
 
 #[test]

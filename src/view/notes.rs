@@ -3,7 +3,7 @@
 use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::state::{Note, State};
-use crate::theme::{FOLDER, PENCIL, PLUS, SEARCH, TRASH, icon_path, palette, type_};
+use crate::theme::{FOLDER, LOCK, PENCIL, PLUS, SEARCH, TRASH, icon_path, palette, type_};
 use crate::view::widgets::{
     centered_note_icon, folder_display, icon_button, icon_button_tinted, primary_button,
     relative_time, secondary_button, shortcut,
@@ -24,6 +24,8 @@ pub fn notes_column_version(s: &State, dark: bool, now: i64) -> u64 {
     for note in &s.notes {
         note.id.hash(&mut h);
         note.folder.hash(&mut h);
+        note.secret.hash(&mut h);
+        note.locked.hash(&mut h);
         note.title.text.hash(&mut h);
         note.snippet.hash(&mut h);
         note.updated_ms.hash(&mut h);
@@ -165,7 +167,21 @@ pub fn notes_column(s: &State, dark: bool, now: i64) -> El {
                 .color(p.accent_ink.alpha(0.72)),
         );
 
-    let action_area = col().w_full().px(18.0).pb(10.0).child(new_button);
+    let action_area = col()
+        .w_full()
+        .px(18.0)
+        .pb(10.0)
+        .gap(7.0)
+        .child(new_button)
+        .child(
+            secondary_button(
+                "new-secret",
+                "New secret note",
+                p,
+                |s: &mut State, tx: &mut Tx| s.new_secret_note(tx),
+            )
+            .w_full(),
+        );
 
     let empty: Option<El> = if visible.is_empty() {
         if searching {
@@ -274,6 +290,28 @@ fn note_card(
     let time = relative_time(note.updated_ms, now);
     let folder = note.folder.clone();
     let title_color = if selected { p.accent } else { p.ink };
+    let mut title_row = row().w_full().gap(8.0).center_y();
+    if note.secret {
+        title_row = title_row.child(icon_path(
+            LOCK,
+            12.0,
+            if selected { p.accent } else { p.ink_soft },
+        ));
+    }
+    title_row = title_row
+        .child(
+            text(title.clone())
+                .font(type_::LIST_TITLE)
+                .color(title_color)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(text(time).font(type_::TINY).color(if selected {
+            p.accent.alpha(0.85)
+        } else {
+            p.ink_faint
+        }));
     let mut card = col()
         .key(format!("note-{id}"))
         .role("button")
@@ -302,26 +340,8 @@ fn note_card(
         })
         .focus_ring(2.0, 1.0, p.accent)
         .on_press(move |s: &mut State, tx: &mut Tx| s.select_note(id, tx))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(title)
-                        .font(type_::LIST_TITLE)
-                        .color(title_color)
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(text(time).font(type_::TINY).color(if selected {
-                    p.accent.alpha(0.85)
-                } else {
-                    p.ink_faint
-                })),
-        );
-    if !note.snippet.is_empty() {
+        .child(title_row);
+    if !note.snippet.is_empty() && !(note.secret && note.locked) {
         card = card.child(
             text(note.snippet.clone())
                 .font(type_::LIST_SNIPPET)

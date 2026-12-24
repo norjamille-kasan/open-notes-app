@@ -85,6 +85,11 @@ impl Account {
     }
 }
 
+pub fn is_secret_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.len() >= 7 && name[name.len() - 7..].eq_ignore_ascii_case(".secret")
+}
+
 #[derive(Clone, Debug)]
 pub struct FileData {
     pub path: String,
@@ -722,7 +727,10 @@ fn scan_tree(dir: &Path) -> Result<(Vec<FileData>, Vec<String>), StorageError> {
                 }
                 folders.insert(rel);
                 stack.push(path);
-            } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") {
+            } else if ft.is_file()
+                && (name.to_ascii_lowercase().ends_with(".md")
+                    || name.to_ascii_lowercase().ends_with(".secret"))
+            {
                 let content = fs::read(&path)
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .unwrap_or_default();
@@ -923,7 +931,7 @@ fn prune_empty_dirs(start: Option<&Path>, root: &Path) {
     }
 }
 
-fn commit_message(ops: &[Op]) -> String {
+pub(crate) fn commit_message(ops: &[Op]) -> String {
     let meaningful: Vec<&Op> = ops
         .iter()
         .filter(|op| match op {
@@ -954,6 +962,8 @@ fn commit_message(ops: &[Op]) -> String {
                         note_title(old),
                         folder_label(folder_of(new_path))
                     )
+                } else if is_secret_path(old) || is_secret_path(new_path) {
+                    "Update secret note".into()
                 } else {
                     format!("Rename {} to {}", note_title(old), note_title(new_path))
                 }
@@ -997,6 +1007,9 @@ fn commit_message(ops: &[Op]) -> String {
 }
 
 fn note_title(path: &str) -> String {
+    if is_secret_path(path) {
+        return "secret note".into();
+    }
     let name = path.rsplit('/').next().unwrap_or(path);
     name.strip_suffix(".md")
         .or_else(|| name.strip_suffix(".MD"))

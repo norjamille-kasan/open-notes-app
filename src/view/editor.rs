@@ -10,7 +10,7 @@ use crate::state::{Note, State};
 use crate::storage;
 use crate::theme::Palette;
 use crate::theme::{
-    ALERT, CODE, EYE, FOLDER, FOLDER_INPUT, LINK, LIST, LIST_ORDERED, PENCIL, QUOTE, TRASH,
+    ALERT, CODE, EYE, FOLDER, FOLDER_INPUT, LINK, LIST, LIST_ORDERED, LOCK, PENCIL, QUOTE, TRASH,
     icon_path, palette, type_,
 };
 use crate::view::widgets::{
@@ -22,6 +22,7 @@ pub fn editor_pane(s: &State, dark: bool) -> El {
     let p = palette(dark);
     let now = storage::now_ms();
     let sheet: El = match s.selected() {
+        Some(note) if note.secret && note.locked => locked_note_sheet(note, &p),
         Some(note) => note_sheet(s, note, &p, now),
         None => empty_sheet(s, &p),
     };
@@ -106,17 +107,129 @@ fn hint(key: String, label: &'static str, p: Palette) -> El {
         .child(text(label).font(type_::TINY).color(p.ink_faint))
 }
 
+fn locked_note_sheet(note: &Note, p: &Palette) -> El {
+    let p = *p;
+    let id = note.id;
+    let header = row()
+        .key("locked-secret-header")
+        .w_full()
+        .px(38.0)
+        .pt(18.0)
+        .pb(4.0)
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .gap(6.0)
+                .center_y()
+                .child(icon_path(FOLDER, 12.0, p.ink_faint))
+                .child(
+                    text(folder_display(&note.folder))
+                        .font(type_::TINY)
+                        .color(p.ink_faint)
+                        .truncate(),
+                ),
+        )
+        .child(icon_button_tinted(
+            "delete-note",
+            TRASH,
+            "Delete note",
+            p,
+            p.ink_soft,
+            p.danger_soft,
+            |s: &mut State, _tx| s.open_delete_note_dialog(),
+        ));
+
+    let content = col()
+        .key("locked-secret-sheet")
+        .w_full()
+        .h_full()
+        .max_w(760.0)
+        .self_center()
+        .min_h(0.0)
+        .child(header)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .padding(32.0)
+                .gap(12.0)
+                .child(centered_note_icon(LOCK, p))
+                .child(
+                    text("Locked secret note")
+                        .font(type_::HERO)
+                        .color(p.ink)
+                        .w_full()
+                        .align(Align::Center),
+                )
+                .child(
+                    text(
+                        "Your passphrase decrypts your secret notes for this session only. It is never saved to disk or GitHub.",
+                    )
+                        .font(type_::DIALOG_BODY)
+                        .color(p.ink_soft)
+                        .max_w(420.0)
+                        .wrap()
+                        .align(Align::Center),
+                )
+                .child(el().h(4.0))
+                .child(primary_button(
+                    "unlock-secret-note",
+                    "Unlock note",
+                    p,
+                    move |s: &mut State, _tx| s.open_unlock_secret_dialog(id),
+                )),
+        );
+    sheet_shell(p).child(content)
+}
+
 fn note_sheet(s: &State, note: &Note, p: &Palette, now: i64) -> El {
     let p = *p;
     let id = note.id;
     let crumb = folder_display(&note.folder);
     let rich_style = rich_style(p);
 
-    let actions = row()
+    let mut crumb_row = row()
+        .grow(1.0)
+        .shrink()
+        .gap(6.0)
+        .center_y()
+        .child(icon_path(FOLDER, 12.0, p.ink_faint))
+        .child(text(crumb).font(type_::TINY).color(p.ink_faint).truncate());
+    if note.secret {
+        crumb_row = crumb_row.child(
+            row()
+                .key("secret-indicator")
+                .gap(4.0)
+                .center_y()
+                .child(icon_path(LOCK, 12.0, p.accent))
+                .child(text("Secret").font(type_::TINY).color(p.ink_soft)),
+        );
+    }
+
+    let mut actions = row()
         .gap(3.0)
         .center_y()
         .child(mode_switch(s.preview, p))
-        .child(el().w(5.0))
+        .child(el().w(5.0));
+    if note.secret && !s.dirty {
+        actions = actions.child(icon_button(
+            "lock-secrets",
+            LOCK,
+            "Lock secrets",
+            p,
+            false,
+            |s: &mut State, _tx| {
+                s.lock_secrets();
+            },
+        ));
+    }
+    actions = actions
         .child(icon_button(
             "move-note",
             FOLDER_INPUT,
@@ -148,15 +261,7 @@ fn note_sheet(s: &State, note: &Note, p: &Palette, now: i64) -> El {
                 .gap(12.0)
                 .center_y()
                 .justify_between()
-                .child(
-                    row()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(6.0)
-                        .center_y()
-                        .child(icon_path(FOLDER, 12.0, p.ink_faint))
-                        .child(text(crumb).font(type_::TINY).color(p.ink_faint).truncate()),
-                )
+                .child(crumb_row)
                 .child(actions),
         )
         .child(

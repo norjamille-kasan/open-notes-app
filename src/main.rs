@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod markdown;
+mod secret;
 mod state;
 mod storage;
 mod theme;
@@ -61,6 +62,15 @@ fn scenes() -> &'static [Scene] {
                 saving: false,
                 error: None,
             });
+        }),
+        ("secret", |s| {
+            *s = State::demo();
+            s.add_locked_demo_secret();
+        }),
+        ("unlock", |s| {
+            *s = State::demo();
+            let id = s.add_locked_demo_secret();
+            s.open_unlock_secret_dialog(id);
         }),
         ("welcome", |s| {
             *s = State::scene_auth(

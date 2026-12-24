@@ -10,6 +10,7 @@ use std::time::Duration;
 use rune::{Block, CloseResponse, Latest, Mark, QuitResponse, TextEdit, Tx, Waker};
 
 use crate::markdown;
+use crate::secret::{self, SecretKey};
 use crate::storage::{self, Account, BootData, FileData, Op, PersistJob, StorageError};
 
 pub const AUTOSAVE_DELAY_SECS: f64 = 1.1;
@@ -33,10 +34,16 @@ pub struct Note {
     pub updated_ms: i64,
     pub dirty: bool,
     pub rev: u64,
+    pub secret: bool,
+    pub locked: bool,
+    pub secret_raw: String,
 }
 
 impl Note {
     pub fn display_title(&self) -> String {
+        if self.secret && self.locked {
+            return "Locked secret".into();
+        }
         let t = self.title.text.trim();
         if t.is_empty() {
             "Untitled".into()
@@ -52,8 +59,15 @@ pub enum AfterUnsaved {
     SelectNote(u64),
     SelectFolder(Option<String>),
     NewNote,
+    NewSecretNote,
     CloseWindow,
     Quit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretAction {
+    OpenNote(u64),
+    NewSecretNote,
 }
 
 pub enum Dialog {
@@ -87,6 +101,17 @@ pub enum Dialog {
         saving: bool,
         error: Option<String>,
     },
+    UnlockSecret {
+        action: SecretAction,
+        passphrase: TextEdit,
+        error: Option<String>,
+    },
+    CreateSecretPassphrase {
+        action: SecretAction,
+        passphrase: TextEdit,
+        confirm: TextEdit,
+        error: Option<String>,
+    },
 }
 
 struct SentNote {
@@ -115,6 +140,7 @@ pub struct State {
     pub preview: bool,
     pub dialog: Option<Dialog>,
     pub next_id: u64,
+    pub secret_key: Option<SecretKey>,
 
     // Persistence
     pub auto_save: bool,
@@ -158,6 +184,7 @@ impl Default for State {
             preview: false,
             dialog: None,
             next_id: 1,
+            secret_key: None,
             auto_save: true,
             settings_dirty: false,
             settings_rev: 0,
@@ -319,6 +346,25 @@ fn desired_path_for(notes: &[Note], note: &Note) -> String {
 }
 
 fn note_from_file(id: u64, folder: String, file: FileData) -> Note {
+    let is_secret = storage::is_secret_path(&file.path);
+    if is_secret {
+        return Note {
+            id,
+            folder,
+            path: file.path.clone(),
+            remote_path: Some(file.path),
+            title: TextEdit::new(""),
+            edit: markdown::from_markdown(""),
+            snippet: String::new(),
+            words: 0,
+            updated_ms: file.modified_ms,
+            dirty: false,
+            rev: 0,
+            secret: true,
+            locked: true,
+            secret_raw: file.content,
+        };
+    }
     let title = title_from_path(&file.path);
     let edit = markdown::from_markdown(&file.content);
     Note {
@@ -333,6 +379,41 @@ fn note_from_file(id: u64, folder: String, file: FileData) -> Note {
         updated_ms: file.modified_ms,
         dirty: false,
         rev: 0,
+        secret: false,
+        locked: false,
+        secret_raw: String::new(),
+    }
+}
+
+/// Decrypt one locked secret note in place with the session key.
+fn decrypt_secret_note(note: &mut Note, key: &SecretKey) -> Result<(), secret::SecretError> {
+    if !note.secret || note.secret_raw.is_empty() {
+        return Ok(());
+    }
+    let (title, body) = secret::open(key, &note.secret_raw)?;
+    let edit = markdown::from_markdown(&body);
+    let snippet = snippet_of(&edit.text);
+    let words = word_count(&edit.text);
+    note.title.replace_text(&title);
+    note.edit = edit;
+    note.snippet = snippet;
+    note.words = words;
+    note.locked = false;
+    note.dirty = false;
+    Ok(())
+}
+
+fn unique_secret_path(notes: &[Note], folder: &str) -> String {
+    loop {
+        let name = secret::opaque_secret_name()
+            .unwrap_or_else(|_| format!("{:016x}.secret", storage::now_ms() as u64));
+        let candidate = join_folder(folder, &name);
+        if !notes
+            .iter()
+            .any(|n| n.path.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
     }
 }
 
@@ -393,7 +474,14 @@ impl State {
             }
             let id = self.next_id;
             self.next_id += 1;
-            notes.push(note_from_file(id, folder, file));
+            let mut note = note_from_file(id, folder, file);
+            if note.secret
+                && !note.secret_raw.is_empty()
+                && let Some(key) = self.secret_key.as_ref()
+            {
+                let _ = decrypt_secret_note(&mut note, key);
+            }
+            notes.push(note);
         }
         self.notes = notes;
         self.folders = folders;
@@ -675,6 +763,256 @@ impl State {
         self.apply_new_note(tx);
     }
 
+    pub fn new_secret_note(&mut self, tx: &mut Tx) {
+        if !matches!(self.phase, Phase::Ready) {
+            return;
+        }
+        if self.has_manual_unsaved() {
+            self.open_unsaved_dialog(AfterUnsaved::NewSecretNote, tx);
+            return;
+        }
+        self.begin_new_secret_note(tx);
+    }
+
+    fn begin_new_secret_note(&mut self, tx: &mut Tx) {
+        if self.secret_key.is_some() {
+            self.apply_new_secret_note(tx);
+            return;
+        }
+        let has_secret_notes = self.notes.iter().any(|n| n.secret);
+        if has_secret_notes {
+            self.dialog = Some(Dialog::UnlockSecret {
+                action: SecretAction::NewSecretNote,
+                passphrase: TextEdit::new("").secure(),
+                error: None,
+            });
+        } else {
+            self.dialog = Some(Dialog::CreateSecretPassphrase {
+                action: SecretAction::NewSecretNote,
+                passphrase: TextEdit::new("").secure(),
+                confirm: TextEdit::new("").secure(),
+                error: None,
+            });
+        }
+    }
+
+    fn apply_new_secret_note(&mut self, tx: &mut Tx) {
+        let folder = "Secrets".to_string();
+        self.folders.insert(folder.clone());
+        let path = unique_secret_path(&self.notes, &folder);
+        let id = self.next_id;
+        self.next_id += 1;
+        let note = Note {
+            id,
+            folder,
+            path,
+            remote_path: None,
+            title: TextEdit::new("Untitled"),
+            edit: markdown::from_markdown(""),
+            snippet: String::new(),
+            words: 0,
+            updated_ms: storage::now_ms(),
+            dirty: true,
+            rev: 1,
+            secret: true,
+            locked: false,
+            secret_raw: String::new(),
+        };
+        self.notes.insert(0, note);
+        self.selected_folder = Some("Secrets".into());
+        self.search.replace_text("");
+        self.selected_note = Some(id);
+        self.preview = false;
+        self.dialog = None;
+        self.mark_state_dirty();
+        tx.instant();
+        tx.focus("note-title", true);
+    }
+
+    pub fn open_unlock_secret_dialog(&mut self, note_id: u64) {
+        if !self.notes.iter().any(|n| n.id == note_id && n.secret) {
+            return;
+        }
+        self.dialog = Some(Dialog::UnlockSecret {
+            action: SecretAction::OpenNote(note_id),
+            passphrase: TextEdit::new("").secure(),
+            error: None,
+        });
+    }
+
+    pub fn submit_unlock_secret(&mut self, tx: &mut Tx) {
+        let Some(Dialog::UnlockSecret {
+            action, passphrase, ..
+        }) = &self.dialog
+        else {
+            return;
+        };
+        let action = action.clone();
+        let passphrase_text = passphrase.text.clone();
+        if passphrase_text.is_empty() {
+            if let Some(Dialog::UnlockSecret { error, .. }) = &mut self.dialog {
+                *error = Some("Enter your passphrase.".into());
+            }
+            return;
+        }
+        let target_raw = match &action {
+            SecretAction::OpenNote(id) => self
+                .note(*id)
+                .filter(|n| n.secret && !n.secret_raw.is_empty())
+                .map(|n| n.secret_raw.clone()),
+            SecretAction::NewSecretNote => None,
+        };
+        let Some(raw) = target_raw.or_else(|| {
+            self.notes
+                .iter()
+                .find(|n| n.secret && !n.secret_raw.is_empty())
+                .map(|n| n.secret_raw.clone())
+        }) else {
+            if let Some(Dialog::UnlockSecret { error, .. }) = &mut self.dialog {
+                *error = Some("There are no encrypted notes to unlock.".into());
+            }
+            return;
+        };
+        let envelope = match secret::parse_envelope(&raw) {
+            Ok(envelope) => envelope,
+            Err(_) => {
+                self.clear_secret_passphrase();
+                if let Some(Dialog::UnlockSecret { error, .. }) = &mut self.dialog {
+                    *error = Some("This secret note file is damaged and can't be opened.".into());
+                }
+                return;
+            }
+        };
+        let key = match secret::derive_key(&passphrase_text, &envelope.salt, envelope.params) {
+            Ok(key) => key,
+            Err(_) => {
+                self.clear_secret_passphrase();
+                if let Some(Dialog::UnlockSecret { error, .. }) = &mut self.dialog {
+                    *error = Some("Couldn't derive a key from that passphrase.".into());
+                }
+                return;
+            }
+        };
+        if secret::open_envelope(&key, &envelope).is_err() {
+            self.clear_secret_passphrase();
+            if let Some(Dialog::UnlockSecret { error, .. }) = &mut self.dialog {
+                *error = Some("That passphrase didn't unlock your secret notes.".into());
+            }
+            let _ = tx;
+            return;
+        }
+
+        // Success: remember the key for this session and decrypt every secret note.
+        let key = {
+            for note in &mut self.notes {
+                if note.secret && !note.secret_raw.is_empty() {
+                    let _ = decrypt_secret_note(note, &key);
+                }
+            }
+            key
+        };
+        self.secret_key = Some(key);
+        self.clear_secret_passphrase();
+        self.dialog = None;
+        match action {
+            SecretAction::OpenNote(id) => self.apply_select_note(id, tx),
+            SecretAction::NewSecretNote => self.apply_new_secret_note(tx),
+        }
+    }
+
+    pub fn submit_create_secret_passphrase(&mut self, tx: &mut Tx) {
+        let Some(Dialog::CreateSecretPassphrase {
+            action,
+            passphrase,
+            confirm,
+            ..
+        }) = &self.dialog
+        else {
+            return;
+        };
+        let action = action.clone();
+        let passphrase_text = passphrase.text.clone();
+        let confirm_text = confirm.text.clone();
+        if passphrase_text.is_empty() {
+            if let Some(Dialog::CreateSecretPassphrase { error, .. }) = &mut self.dialog {
+                *error = Some("Enter a passphrase.".into());
+            }
+            return;
+        }
+        if passphrase_text.chars().count() < 8 {
+            if let Some(Dialog::CreateSecretPassphrase { error, .. }) = &mut self.dialog {
+                *error = Some("Use at least 8 characters for the passphrase.".into());
+            }
+            return;
+        }
+        if passphrase_text != confirm_text {
+            if let Some(Dialog::CreateSecretPassphrase { error, .. }) = &mut self.dialog {
+                *error = Some("The passphrases don't match.".into());
+            }
+            return;
+        }
+        let key = match secret::create_key(&passphrase_text) {
+            Ok(key) => key,
+            Err(_) => {
+                if let Some(Dialog::CreateSecretPassphrase { error, .. }) = &mut self.dialog {
+                    *error = Some("Couldn't create the encryption key.".into());
+                }
+                return;
+            }
+        };
+        self.secret_key = Some(key);
+        self.clear_secret_passphrase();
+        self.dialog = None;
+        match action {
+            SecretAction::NewSecretNote => self.apply_new_secret_note(tx),
+            SecretAction::OpenNote(id) => {
+                if let Some(note) = self.notes.iter_mut().find(|n| n.id == id)
+                    && note.secret
+                    && !note.secret_raw.is_empty()
+                    && let Some(key) = self.secret_key.as_ref()
+                {
+                    let _ = decrypt_secret_note(note, key);
+                }
+                self.apply_select_note(id, tx);
+            }
+        }
+    }
+
+    fn clear_secret_passphrase(&mut self) {
+        if let Some(Dialog::UnlockSecret { passphrase, .. }) = &mut self.dialog {
+            passphrase.replace_text("");
+        }
+        if let Some(Dialog::CreateSecretPassphrase {
+            passphrase,
+            confirm,
+            ..
+        }) = &mut self.dialog
+        {
+            passphrase.replace_text("");
+            confirm.replace_text("");
+        }
+    }
+
+    /// Drop the session key and clear every decrypted secret note. Refuses while a secret note
+    /// has unsaved edits so plaintext is never discarded silently.
+    pub fn lock_secrets(&mut self) -> bool {
+        if self.notes.iter().any(|n| n.secret && !n.locked && n.dirty) {
+            return false;
+        }
+        self.secret_key = None;
+        for note in &mut self.notes {
+            if note.secret {
+                note.title.replace_text("");
+                note.edit = markdown::from_markdown("");
+                note.snippet.clear();
+                note.words = 0;
+                note.locked = true;
+                note.dirty = false;
+            }
+        }
+        true
+    }
+
     fn apply_new_note(&mut self, tx: &mut Tx) {
         let folder = self.selected_folder.clone().unwrap_or_default();
         let path = unique_path_in(&self.notes, &folder, "Untitled", None);
@@ -692,6 +1030,9 @@ impl State {
             updated_ms: storage::now_ms(),
             dirty: true,
             rev: 1,
+            secret: false,
+            locked: false,
+            secret_raw: String::new(),
         };
         self.notes.insert(0, note);
         self.search.replace_text("");
@@ -802,6 +1143,7 @@ impl State {
         if matches!(self.dialog, Some(Dialog::Unsaved { saving: true, .. })) {
             return;
         }
+        self.clear_secret_passphrase();
         let had = self.dialog.take().is_some();
         if had && self.selected_note.is_some() && matches!(self.phase, Phase::Ready) {
             tx.focus("note-editor", false);
@@ -876,6 +1218,7 @@ impl State {
             AfterUnsaved::SelectNote(id) => self.apply_select_note(id, tx),
             AfterUnsaved::SelectFolder(folder) => self.apply_select_folder(folder, tx),
             AfterUnsaved::NewNote => self.apply_new_note(tx),
+            AfterUnsaved::NewSecretNote => self.begin_new_secret_note(tx),
             AfterUnsaved::CloseWindow => tx.close_window(),
             AfterUnsaved::Quit => tx.quit(),
         }
@@ -1118,14 +1461,42 @@ impl State {
         let desired: Vec<String> = self
             .notes
             .iter()
-            .map(|n| desired_path_for(&self.notes, n))
+            .map(|n| {
+                if n.secret {
+                    // Secret filenames are opaque and never follow the title.
+                    n.path.clone()
+                } else {
+                    desired_path_for(&self.notes, n)
+                }
+            })
             .collect();
         let mut sent = Vec::new();
+        let secret_key = self.secret_key.as_ref();
         for (note, new_path) in self.notes.iter_mut().zip(desired) {
+            if note.secret && note.locked {
+                // Locked notes hold no plaintext and are never written.
+                note.dirty = false;
+                continue;
+            }
             let path_changed = note.remote_path.as_deref() != Some(new_path.as_str());
             if note.dirty || path_changed {
                 note.path = new_path.clone();
-                let content = markdown::to_markdown(&note.edit);
+                let content = if note.secret {
+                    let Some(key) = secret_key else {
+                        note.locked = true;
+                        note.dirty = false;
+                        continue;
+                    };
+                    let title = note.title.text.clone();
+                    let body = markdown::to_markdown(&note.edit);
+                    let Ok(envelope) = secret::seal(key, &title, &body) else {
+                        continue;
+                    };
+                    note.secret_raw = envelope.clone();
+                    envelope
+                } else {
+                    markdown::to_markdown(&note.edit)
+                };
                 ops.push(Op::SaveNote {
                     old_path: note.remote_path.clone(),
                     new_path: new_path.clone(),
@@ -1460,11 +1831,17 @@ pub fn on_quit_request(s: &mut State, tx: &mut Tx) -> QuitResponse {
 }
 
 fn mark_note_path_changed(note: &mut Note) {
+    if note.secret && note.locked {
+        return;
+    }
     note.dirty = true;
     note.rev = note.rev.wrapping_add(1);
 }
 
 fn note_matches(note: &Note, query: &str) -> bool {
+    if note.secret && note.locked {
+        return false;
+    }
     if note.title.text.to_lowercase().contains(query) {
         return true;
     }
@@ -1603,6 +1980,9 @@ impl State {
                 updated_ms: now - ago_ms,
                 dirty: false,
                 rev: 0,
+                secret: false,
+                locked: false,
+                secret_raw: String::new(),
             }
         };
         let welcome = concat!(
@@ -1667,6 +2047,44 @@ impl State {
         s.selected_note = s.notes.first().map(|n| n.id);
         s.last_saved_ms = now;
         s
+    }
+
+    /// Adds a locked secret note for the headless `secret` and `unlock` scenes.
+    pub fn add_locked_demo_secret(&mut self) -> u64 {
+        let key = secret::create_key("demo passphrase").expect("demo key");
+        let raw = key
+            .seal(
+                "API keys",
+                "## Staging\n\n- TOKEN=not-a-real-token\n- DB_PASSWORD=not-a-real-password\n",
+            )
+            .expect("demo envelope");
+        let id = self.next_id;
+        self.next_id += 1;
+        self.folders.insert("Secrets".into());
+        let path = format!("Secrets/{id:016x}.secret");
+        let now = storage::now_ms();
+        self.notes.insert(
+            0,
+            Note {
+                id,
+                folder: "Secrets".into(),
+                path: path.clone(),
+                remote_path: Some(path),
+                title: TextEdit::new(""),
+                edit: markdown::from_markdown(""),
+                snippet: String::new(),
+                words: 0,
+                updated_ms: now,
+                dirty: false,
+                rev: 0,
+                secret: true,
+                locked: true,
+                secret_raw: raw,
+            },
+        );
+        self.selected_note = Some(id);
+        self.preview = false;
+        id
     }
 
     pub fn scene_loading() -> Self {
