@@ -92,6 +92,7 @@ pub fn spec() -> AppSpec<State> {
 }
 
 fn main() {
+    let _ = rune::set_app_icon(&include_bytes!("../assets/icon.png")[..]);
     rune::App::new(spec())
         .on_close_request(state::on_close_request)
         .on_quit_request(state::on_quit_request)

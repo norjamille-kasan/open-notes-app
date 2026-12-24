@@ -1,6 +1,6 @@
 # open-notes
 
-<img src="assets/icon.svg" width="64" height="64" alt="Open Notes icon">
+<img src="assets/icon.png" width="64" height="64" alt="Open Notes icon">
 
 A minimal, Markdown-native note-taking app built with [Rune](https://github.com/anomalyco/rune).
 Notes stay as plain `.md` files and folders as directories in a private GitHub repository called

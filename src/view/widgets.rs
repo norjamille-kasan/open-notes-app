@@ -6,13 +6,20 @@ use crate::state::State;
 use crate::theme::{Palette, icon_path, type_};
 
 pub fn brand_mark(p: Palette, size: f32) -> El {
+    static PIXELS: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
+    let pixels = PIXELS.get_or_init(|| {
+        rune::Pixels::from_rgba(
+            128,
+            128,
+            include_bytes!("../../assets/icon-128.rgba").to_vec(),
+        )
+    });
     el().key("brand-mark")
         .size(size, size)
         .radius(size * 0.29)
-        .fill(p.accent)
-        .center()
+        .clip_rounded(size * 0.29)
         .shadow(2.0, 6.0, p.accent.alpha(0.28))
-        .child(icon_path(crate::theme::PENCIL, size * 0.52, p.accent_ink))
+        .child(el().size(size, size).pixels(pixels))
 }
 
 pub fn icon_button(
