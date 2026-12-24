@@ -1,6 +1,6 @@
 //! Left navigation: brand, repository sync control, search, the folder tree, and account footer.
 
-use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, El, ScrollSpec, Spring, Tx, col, el, row, text, text_input};
 
 use crate::state::State;
 use crate::theme::{
@@ -318,6 +318,59 @@ pub fn sidebar(s: &State, dark: bool) -> El {
         .pb(8.0)
         .child(tree);
 
+    let knob = el()
+        .key("auto-save-knob")
+        .absolute(if s.auto_save { 16.0 } else { 2.0 }, 2.0)
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .fill(Color::WHITE)
+        .shadow(1.0, 2.0, p.shadow);
+    let switch = el()
+        .key("auto-save-switch")
+        .role("switch")
+        .label("Auto-save")
+        .help("Save changes to GitHub automatically after edits")
+        .checked(s.auto_save)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .size(34.0, 20.0)
+        .radius(10.0)
+        .fill(if s.auto_save {
+            p.accent
+        } else {
+            p.ink.alpha(0.22)
+        })
+        .motion(Spring::new(0.32, 0.72))
+        .press_scale(0.95)
+        .focus_ring(2.0, 2.0, p.accent)
+        .on_press(|s: &mut State, _tx: &mut Tx| s.toggle_auto_save())
+        .child(knob);
+    let auto_row = row()
+        .key("auto-save-row")
+        .w_full()
+        .px(16.0)
+        .py(9.0)
+        .gap(8.0)
+        .items_center()
+        .justify_between()
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line_soft)
+        .child(
+            col()
+                .gap(1.0)
+                .child(text("Auto-save").font(type_::LABEL_STRONG).color(p.ink))
+                .child(
+                    text(if s.auto_save {
+                        "Save after edits"
+                    } else {
+                        "Manual save"
+                    })
+                    .font(type_::TINY)
+                    .color(p.ink_faint),
+                ),
+        )
+        .child(switch);
+
     let footer = row()
         .key("account-footer")
         .w_full()
@@ -325,7 +378,6 @@ pub fn sidebar(s: &State, dark: bool) -> El {
         .py(12.0)
         .gap(10.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.line_soft)
         .child(
             el().size(32.0, 32.0)
                 .radius(16.0)
@@ -387,6 +439,7 @@ pub fn sidebar(s: &State, dark: bool) -> El {
         )
         .child(folder_header)
         .child(scroll)
+        .child(auto_row)
         .child(footer)
 }
 

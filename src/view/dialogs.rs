@@ -2,9 +2,9 @@
 
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text, text_input};
 
-use crate::state::{Dialog, State};
+use crate::state::{AfterUnsaved, Dialog, State};
 use crate::theme::Palette;
-use crate::theme::{CHECK, FOLDER, NOTE, PENCIL, TRASH, icon_path, palette, type_};
+use crate::theme::{ALERT, CHECK, FOLDER, NOTE, PENCIL, TRASH, icon_path, palette, type_};
 use crate::view::widgets::{danger_button, dialog_input_style, ghost_button, primary_button};
 
 const INPUT: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
@@ -29,6 +29,11 @@ pub fn dialog(s: &State, dark: bool) -> El {
         Dialog::DeleteNote { title, .. } => delete_note(title, p),
         Dialog::MoveNote { note_id } => move_note(s, *note_id, p),
         Dialog::Link { url, error } => link(s, url, error.as_deref(), p),
+        Dialog::Unsaved {
+            after,
+            saving,
+            error,
+        } => unsaved(after, *saving, error.as_deref(), p),
     };
     el().key("dialog-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -458,4 +463,108 @@ fn link(s: &State, url: &rune::TextEdit, error: Option<&str>, p: Palette) -> El 
         ],
         p,
     ))
+}
+
+fn action_verb(after: &AfterUnsaved) -> &'static str {
+    match after {
+        AfterUnsaved::SelectNote(_) => "opening another note",
+        AfterUnsaved::SelectFolder(_) => "switching folders",
+        AfterUnsaved::NewNote => "creating a new note",
+        AfterUnsaved::CloseWindow => "closing the window",
+        AfterUnsaved::Quit => "quitting",
+    }
+}
+
+fn unsaved(after: &AfterUnsaved, saving: bool, error: Option<&str>, p: Palette) -> El {
+    let subtitle = if saving {
+        "Saving your changes to GitHub…".to_string()
+    } else {
+        format!(
+            "You have unsaved changes. Save them before {}.",
+            action_verb(after)
+        )
+    };
+    let mut c =
+        card("dialog-unsaved", p).child(header(ALERT, "Unsaved changes", Some(subtitle), false, p));
+    if let Some(err) = error_line(error, p) {
+        c = c.child(err);
+    }
+    if saving {
+        return c.child(
+            row().w_full().pt(4.0).justify_end().child(
+                row()
+                    .key("unsaved-saving")
+                    .h(36.0)
+                    .px(14.0)
+                    .center_y()
+                    .radius(10.0)
+                    .fill(p.accent.alpha(0.55))
+                    .child(
+                        text("Saving…")
+                            .font(type_::LABEL_STRONG)
+                            .color(p.accent_ink),
+                    ),
+            ),
+        );
+    }
+    let cancel = ghost_button(
+        "unsaved-cancel",
+        "Cancel",
+        p,
+        |s: &mut State, tx: &mut rune::Tx| s.close_dialog(tx),
+    );
+    let save_label = match after {
+        AfterUnsaved::SelectNote(_) => "Save & open",
+        AfterUnsaved::SelectFolder(_) => "Save & switch",
+        AfterUnsaved::NewNote => "Save & create",
+        AfterUnsaved::CloseWindow => "Save & close",
+        AfterUnsaved::Quit => "Save & quit",
+    };
+    let save = primary_button(
+        "unsaved-save",
+        save_label,
+        p,
+        |s: &mut State, tx: &mut rune::Tx| s.unsaved_save(tx),
+    );
+    let mut right = row().gap(8.0).center_y();
+    if matches!(after, AfterUnsaved::CloseWindow | AfterUnsaved::Quit) {
+        let label = if matches!(after, AfterUnsaved::Quit) {
+            "Discard & quit"
+        } else {
+            "Discard & close"
+        };
+        right = right.child(discard_button(label, p));
+    }
+    right = right.child(save);
+    c.child(
+        row()
+            .w_full()
+            .pt(4.0)
+            .justify_between()
+            .center_y()
+            .child(cancel)
+            .child(right),
+    )
+}
+
+fn discard_button(label: &'static str, p: Palette) -> El {
+    row()
+        .key("unsaved-discard")
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(36.0)
+        .px(14.0)
+        .center_y()
+        .radius(10.0)
+        .fill(Color::TRANSPARENT)
+        .border(1.0, p.danger.alpha(0.35))
+        .hover_fill(p.danger_soft)
+        .press_fill(p.danger.alpha(0.18))
+        .press_scale(0.975)
+        .focus_ring(2.0, 2.0, p.accent)
+        .on_press(|s: &mut State, tx: &mut rune::Tx| s.unsaved_discard(tx))
+        .child(text(label).font(type_::LABEL_STRONG).color(p.danger))
 }

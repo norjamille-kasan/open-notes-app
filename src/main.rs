@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use rune::AppSpec;
 
-use crate::state::State;
+use crate::state::{AfterUnsaved, Dialog, State};
 
 type Scene = (&'static str, fn(&mut State));
 
@@ -40,6 +40,28 @@ fn scenes() -> &'static [Scene] {
             *s = State::demo();
             s.open_link_dialog();
         }),
+        ("manual", |s| {
+            *s = State::demo();
+            s.auto_save = false;
+        }),
+        ("manual-dirty", |s| {
+            *s = State::demo();
+            s.auto_save = false;
+            s.dirty = true;
+            if let Some(note) = s.notes.first_mut() {
+                note.dirty = true;
+            }
+        }),
+        ("unsaved", |s| {
+            *s = State::demo();
+            s.auto_save = false;
+            s.dirty = true;
+            s.dialog = Some(Dialog::Unsaved {
+                after: AfterUnsaved::CloseWindow,
+                saving: false,
+                error: None,
+            });
+        }),
         ("welcome", |s| {
             *s = State::scene_auth(
                 "GitHub CLI is not signed in. Run  gh auth login  in a terminal, then press Try again.",
@@ -61,6 +83,9 @@ pub fn spec() -> AppSpec<State> {
         scenes: scenes(),
         min_size: Some((1040.0, 640.0)),
         setup: Some(|s: &mut State, waker| {
+            if !s.boot_started {
+                s.load_prefs();
+            }
             s.attach_waker(waker);
             s.start_boot();
         }),
@@ -71,6 +96,8 @@ pub fn spec() -> AppSpec<State> {
 
 fn main() {
     rune::App::new(spec())
+        .on_close_request(state::on_close_request)
+        .on_quit_request(state::on_quit_request)
         .settle_ready(Duration::from_secs(30), |s: &State| s.is_settled())
         .run();
 }

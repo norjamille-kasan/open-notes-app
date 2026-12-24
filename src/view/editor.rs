@@ -286,6 +286,17 @@ fn note_sheet(s: &State, note: &Note, p: &Palette, now: i64) -> El {
         )
     };
     let (status_text, status_color) = footer_status(s, p, now);
+    let mut footer_right = row().gap(8.0).center_y();
+    if !s.auto_save && s.dirty && !s.saving && !s.syncing {
+        footer_right = footer_right.child(save_button(p));
+    }
+    footer_right = footer_right.child(
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(status_dot(status_color, 6.0))
+            .child(text(status_text).font(type_::TINY).color(p.ink_soft)),
+    );
     let footer = row()
         .key("editor-footer")
         .w_full()
@@ -295,13 +306,7 @@ fn note_sheet(s: &State, note: &Note, p: &Palette, now: i64) -> El {
         .justify_between()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line_soft)
         .child(text(words).font(type_::TINY).color(p.ink_faint))
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(status_dot(status_color, 6.0))
-                .child(text(status_text).font(type_::TINY).color(p.ink_soft)),
-        );
+        .child(footer_right);
 
     let mut inner = col()
         .key("sheet-inner")
@@ -614,6 +619,32 @@ fn sync_banner(s: &State, p: Palette) -> Option<El> {
     )
 }
 
+fn save_button(p: Palette) -> El {
+    row()
+        .key("save-note")
+        .role("button")
+        .label("Save changes")
+        .help(format!("Save changes ({})", shortcut("S")))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(24.0)
+        .px(9.0)
+        .center_y()
+        .radius(7.0)
+        .fill(p.accent_soft)
+        .border(1.0, p.accent.alpha(0.35))
+        .hover_fill(p.accent.alpha(0.22))
+        .press_fill(p.accent.alpha(0.32))
+        .press_scale(0.96)
+        .focus_ring(2.0, 1.0, p.accent)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.save_now();
+            tx.focus("note-editor", false);
+        })
+        .child(text("Save").font(type_::TINY).color(p.accent))
+}
+
 fn footer_status(s: &State, p: Palette, now: i64) -> (String, Color) {
     if s.syncing || s.saving {
         let label = if s.syncing {
@@ -625,7 +656,12 @@ fn footer_status(s: &State, p: Palette, now: i64) -> (String, Color) {
     } else if s.save_error.is_some() || s.sync_error.is_some() {
         ("Not synced".to_string(), p.danger)
     } else if s.dirty {
-        ("Editing…".to_string(), p.warn)
+        let label = if s.auto_save {
+            "Editing…"
+        } else {
+            "Unsaved changes"
+        };
+        (label.to_string(), p.warn)
     } else if s.last_saved_ms > 0 {
         (
             format!("Saved {}", relative_time(s.last_saved_ms, now)),

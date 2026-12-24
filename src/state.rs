@@ -7,7 +7,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use rune::{Block, Latest, Mark, TextEdit, Tx, Waker};
+use rune::prefs::Prefs;
+use rune::{Block, CloseResponse, Latest, Mark, QuitResponse, TextEdit, Tx, Waker};
 
 use crate::markdown;
 use crate::storage::{self, Account, BootData, FileData, Op, PersistJob, StorageError};
@@ -46,6 +47,16 @@ impl Note {
     }
 }
 
+/// What to do after the user answers an "unsaved changes" prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AfterUnsaved {
+    SelectNote(u64),
+    SelectFolder(Option<String>),
+    NewNote,
+    CloseWindow,
+    Quit,
+}
+
 pub enum Dialog {
     NewFolder {
         parent: String,
@@ -70,6 +81,11 @@ pub enum Dialog {
     },
     Link {
         url: TextEdit,
+        error: Option<String>,
+    },
+    Unsaved {
+        after: AfterUnsaved,
+        saving: bool,
         error: Option<String>,
     },
 }
@@ -102,9 +118,12 @@ pub struct State {
     pub next_id: u64,
 
     // Persistence
+    pub auto_save: bool,
+    prefs: Prefs,
     pending_ops: Vec<Op>,
     pending_deletes: Vec<String>,
     pub dirty: bool,
+    after_save: Option<AfterUnsaved>,
     save_due: Option<f64>,
     save_in_flight: bool,
     pub saving: bool,
@@ -138,9 +157,12 @@ impl Default for State {
             preview: false,
             dialog: None,
             next_id: 1,
+            auto_save: true,
+            prefs: Prefs::memory(),
             pending_ops: Vec::new(),
             pending_deletes: Vec::new(),
             dirty: false,
+            after_save: None,
             save_due: None,
             save_in_flight: false,
             saving: false,
@@ -475,16 +497,47 @@ impl State {
     }
 
     // -----------------------------------------------------------------------
+    // Preferences
+    // -----------------------------------------------------------------------
+
+    /// Load the persisted preference for automatic saving. Called once at startup.
+    pub fn load_prefs(&mut self) {
+        let prefs = Prefs::open("open-notes");
+        self.auto_save = prefs.get::<bool>("auto_save").unwrap_or(true);
+        self.prefs = prefs;
+    }
+
+    pub fn toggle_auto_save(&mut self) {
+        self.auto_save = !self.auto_save;
+        self.save_due = None;
+        if self.auto_save {
+            self.save_error = None;
+        }
+        let _ = self.prefs.set("auto_save", &self.auto_save);
+    }
+
+    fn has_manual_unsaved(&self) -> bool {
+        !self.auto_save && self.dirty
+    }
+
+    // -----------------------------------------------------------------------
     // Selection
     // -----------------------------------------------------------------------
 
     pub fn select_folder(&mut self, folder: Option<String>, tx: &mut Tx) {
-        self.selected_folder = folder;
-        if let Some(f) = &self.selected_folder
-            && !self.folders.contains(f)
-        {
-            self.selected_folder = None;
+        let target = folder.filter(|f| self.folders.contains(f));
+        if self.selected_folder == target {
+            return;
         }
+        if self.has_manual_unsaved() {
+            self.open_unsaved_dialog(AfterUnsaved::SelectFolder(target), tx);
+            return;
+        }
+        self.apply_select_folder(target, tx);
+    }
+
+    fn apply_select_folder(&mut self, folder: Option<String>, tx: &mut Tx) {
+        self.selected_folder = folder.filter(|f| self.folders.contains(f));
         let current_visible = self
             .selected_note
             .is_some_and(|id| self.visible_notes().iter().any(|n| n.id == id));
@@ -498,9 +551,25 @@ impl State {
         if !self.notes.iter().any(|n| n.id == id) {
             return;
         }
+        if self.selected_note == Some(id) {
+            self.preview = false;
+            tx.focus("note-editor", false);
+            return;
+        }
+        if self.has_manual_unsaved() {
+            self.open_unsaved_dialog(AfterUnsaved::SelectNote(id), tx);
+            return;
+        }
+        self.apply_select_note(id, tx);
+    }
+
+    fn apply_select_note(&mut self, id: u64, tx: &mut Tx) {
+        if !self.notes.iter().any(|n| n.id == id) {
+            return;
+        }
         self.selected_note = Some(id);
         self.preview = false;
-        self.close_dialog(tx);
+        self.dialog = None;
         tx.focus("note-editor", false);
     }
 
@@ -559,7 +628,9 @@ impl State {
 
     pub fn note_title_submitted(&mut self, tx: &mut Tx) {
         tx.focus("note-editor", false);
-        self.save_now();
+        if self.auto_save {
+            self.save_now();
+        }
     }
 
     pub fn toggle_mark(&mut self, mark: Mark, tx: &mut Tx) {
@@ -588,6 +659,14 @@ impl State {
         if !matches!(self.phase, Phase::Ready) {
             return;
         }
+        if self.has_manual_unsaved() {
+            self.open_unsaved_dialog(AfterUnsaved::NewNote, tx);
+            return;
+        }
+        self.apply_new_note(tx);
+    }
+
+    fn apply_new_note(&mut self, tx: &mut Tx) {
         let folder = self.selected_folder.clone().unwrap_or_default();
         let path = unique_path_in(&self.notes, &folder, "Untitled", None);
         let id = self.next_id;
@@ -711,10 +790,110 @@ impl State {
     }
 
     pub fn close_dialog(&mut self, tx: &mut Tx) {
+        if matches!(self.dialog, Some(Dialog::Unsaved { saving: true, .. })) {
+            return;
+        }
         let had = self.dialog.take().is_some();
         if had && self.selected_note.is_some() && matches!(self.phase, Phase::Ready) {
             tx.focus("note-editor", false);
         }
+    }
+
+    fn open_unsaved_dialog(&mut self, after: AfterUnsaved, _tx: &mut Tx) {
+        if matches!(self.dialog, Some(Dialog::Unsaved { .. })) {
+            return;
+        }
+        self.dialog = Some(Dialog::Unsaved {
+            after,
+            saving: false,
+            error: None,
+        });
+    }
+
+    /// Save the pending changes and then continue with the action that needed a clean state.
+    pub fn unsaved_save(&mut self, tx: &mut Tx) {
+        let Some(Dialog::Unsaved {
+            after,
+            saving,
+            error,
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        if *saving {
+            return;
+        }
+        let after = after.clone();
+        *saving = true;
+        *error = None;
+        self.save_error = None;
+        self.dirty = true;
+        self.save_due = None;
+        self.after_save = Some(after.clone());
+        if self.save_in_flight {
+            return;
+        }
+        if !self.start_save() {
+            self.after_save = None;
+            self.dialog = None;
+            self.run_after(after, tx);
+        }
+    }
+
+    /// Close or quit without saving the pending changes. Only offered for window close and quit.
+    pub fn unsaved_discard(&mut self, tx: &mut Tx) {
+        let Some(Dialog::Unsaved { after, .. }) = &self.dialog else {
+            return;
+        };
+        let after = after.clone();
+        if !matches!(after, AfterUnsaved::CloseWindow | AfterUnsaved::Quit) {
+            return;
+        }
+        self.dialog = None;
+        self.after_save = None;
+        self.dirty = false;
+        self.save_due = None;
+        self.save_error = None;
+        self.sync_error = None;
+        match after {
+            AfterUnsaved::CloseWindow => tx.close_window(),
+            AfterUnsaved::Quit => tx.quit(),
+            _ => {}
+        }
+    }
+
+    fn run_after(&mut self, after: AfterUnsaved, tx: &mut Tx) {
+        match after {
+            AfterUnsaved::SelectNote(id) => self.apply_select_note(id, tx),
+            AfterUnsaved::SelectFolder(folder) => self.apply_select_folder(folder, tx),
+            AfterUnsaved::NewNote => self.apply_new_note(tx),
+            AfterUnsaved::CloseWindow => tx.close_window(),
+            AfterUnsaved::Quit => tx.quit(),
+        }
+    }
+
+    /// Window close / app quit: prompt when manual saving is on, otherwise flush pending edits.
+    fn handle_close(&mut self, after: AfterUnsaved, tx: &mut Tx) -> bool {
+        if !matches!(self.phase, Phase::Ready) {
+            return true;
+        }
+        if self.dirty && (!self.auto_save || self.save_error.is_some()) {
+            if self.save_in_flight || self.saving {
+                self.after_save = Some(after);
+                return false;
+            }
+            self.open_unsaved_dialog(after, tx);
+            return false;
+        }
+        if self.save_in_flight || (self.auto_save && self.dirty) {
+            self.after_save = Some(after);
+            if !self.save_in_flight && !self.start_save() {
+                self.after_save = None;
+                return true;
+            }
+            return false;
+        }
+        true
     }
 
     pub fn submit_new_folder(&mut self) {
@@ -1044,7 +1223,7 @@ impl State {
         self.refresh.request((), |_| storage::refresh());
     }
 
-    fn finish_save(&mut self, res: Result<(), StorageError>) {
+    fn finish_save(&mut self, res: Result<(), StorageError>, tx: &mut Tx) {
         self.saving = false;
         self.save_in_flight = false;
         let sent = std::mem::take(&mut self.inflight_notes);
@@ -1086,12 +1265,24 @@ impl State {
                     self.sync_after_save = false;
                     self.begin_refresh_now();
                 }
+                if let Some(after) = self.after_save.take() {
+                    if matches!(self.dialog, Some(Dialog::Unsaved { .. })) {
+                        self.dialog = None;
+                    }
+                    self.run_after(after, tx);
+                }
             }
             Err(err) => {
-                self.save_error = Some(err.message().to_string());
+                let message = err.message().to_string();
+                self.save_error = Some(message.clone());
                 self.dirty = true;
                 self.save_due = None;
                 self.sync_after_save = false;
+                self.after_save = None;
+                if let Some(Dialog::Unsaved { saving, error, .. }) = &mut self.dialog {
+                    *saving = false;
+                    *error = Some(message);
+                }
             }
         }
     }
@@ -1150,7 +1341,39 @@ impl State {
         !matches!(self.phase, Phase::Loading)
             && (self.save_error.is_some()
                 || self.sync_error.is_some()
-                || (!self.dirty && !self.saving && !self.save_in_flight && !self.syncing))
+                || (!self.saving
+                    && !self.save_in_flight
+                    && !self.syncing
+                    && (!self.auto_save || !self.dirty)))
+    }
+
+    /// Whether there are edits that a manual save would flush right now.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.dirty && !self.syncing
+    }
+}
+
+/// Window close request hook: prompts when manual saving is on.
+pub fn on_close_request(s: &mut State, tx: &mut Tx) -> CloseResponse {
+    if matches!(s.dialog, Some(Dialog::Unsaved { .. })) {
+        return CloseResponse::Defer;
+    }
+    if s.handle_close(AfterUnsaved::CloseWindow, tx) {
+        CloseResponse::Close
+    } else {
+        CloseResponse::Defer
+    }
+}
+
+/// App quit request hook: prompts when manual saving is on.
+pub fn on_quit_request(s: &mut State, tx: &mut Tx) -> QuitResponse {
+    if matches!(s.dialog, Some(Dialog::Unsaved { .. })) {
+        return QuitResponse::Defer;
+    }
+    if s.handle_close(AfterUnsaved::Quit, tx) {
+        QuitResponse::Quit
+    } else {
+        QuitResponse::Defer
     }
 }
 
@@ -1190,14 +1413,14 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if let Some(res) = s.persist.take() {
         changed = true;
-        s.finish_save(res);
+        s.finish_save(res, tx);
     }
     if let Some(res) = s.refresh.take() {
         changed = true;
         s.finish_refresh(res);
     }
     if matches!(s.phase, Phase::Ready) {
-        if s.dirty && !s.save_in_flight && s.save_error.is_none() {
+        if s.auto_save && s.dirty && !s.save_in_flight && s.save_error.is_none() {
             match s.save_due {
                 None => {
                     let delay = if s.sync_after_save {
@@ -1218,7 +1441,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 Some(_) => {}
             }
-        } else if !s.dirty {
+        } else {
             s.save_due = None;
         }
     }

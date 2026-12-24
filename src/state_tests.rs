@@ -353,3 +353,156 @@ fn collect_save_ops_snapshots_content_paths_and_folders() {
     assert_eq!(reading_note.path, "Archive/Books I love.md");
     assert_eq!(reading_note.folder, "Archive");
 }
+
+#[test]
+fn manual_save_mode_prompts_before_switching_notes_folders_or_creating() {
+    let mut s = State::demo();
+    let mut tx = Tx::default();
+    s.auto_save = false;
+    let selected = s.selected_note.unwrap();
+    let target = s.notes.iter().find(|n| n.id != selected).unwrap().id;
+    let notes_before = s.notes.len();
+
+    s.notes
+        .iter_mut()
+        .find(|n| n.id == selected)
+        .unwrap()
+        .edit
+        .insert("Draft ");
+    s.content_changed(selected);
+    assert!(s.dirty);
+
+    s.select_note(target, &mut tx);
+    assert_eq!(s.selected_note, Some(selected), "note did not switch");
+    match &s.dialog {
+        Some(Dialog::Unsaved { after, saving, .. }) => {
+            assert_eq!(*after, AfterUnsaved::SelectNote(target));
+            assert!(!saving);
+        }
+        _ => panic!("expected unsaved prompt for switching notes"),
+    }
+    s.close_dialog(&mut tx);
+    assert!(s.dialog.is_none());
+
+    s.select_folder(Some("Ideas".into()), &mut tx);
+    assert_eq!(s.selected_folder, None);
+    match &s.dialog {
+        Some(Dialog::Unsaved {
+            after: AfterUnsaved::SelectFolder(folder),
+            ..
+        }) => assert_eq!(folder.as_deref(), Some("Ideas")),
+        _ => panic!("expected unsaved prompt for switching folders"),
+    }
+    s.close_dialog(&mut tx);
+
+    s.new_note(&mut tx);
+    assert_eq!(s.notes.len(), notes_before);
+    match &s.dialog {
+        Some(Dialog::Unsaved {
+            after: AfterUnsaved::NewNote,
+            ..
+        }) => {}
+        _ => panic!("expected unsaved prompt for a new note"),
+    }
+}
+
+#[test]
+fn manual_mode_prompts_on_close_and_quit_and_can_discard() {
+    let mut s = State::demo();
+    let mut tx = Tx::default();
+    s.auto_save = false;
+    let selected = s.selected_note.unwrap();
+    s.content_changed(selected);
+
+    assert!(matches!(
+        on_close_request(&mut s, &mut tx),
+        CloseResponse::Defer
+    ));
+    match &s.dialog {
+        Some(Dialog::Unsaved {
+            after: AfterUnsaved::CloseWindow,
+            ..
+        }) => {}
+        _ => panic!("expected unsaved prompt on close"),
+    }
+    s.unsaved_discard(&mut tx);
+    assert!(s.dialog.is_none());
+    assert!(!s.dirty);
+    assert!(matches!(
+        on_close_request(&mut s, &mut tx),
+        CloseResponse::Close
+    ));
+
+    s.content_changed(selected);
+    assert!(matches!(
+        on_quit_request(&mut s, &mut tx),
+        QuitResponse::Defer
+    ));
+    match &s.dialog {
+        Some(Dialog::Unsaved {
+            after: AfterUnsaved::Quit,
+            ..
+        }) => {}
+        _ => panic!("expected unsaved prompt on quit"),
+    }
+    s.close_dialog(&mut tx);
+
+    // With nothing unsaved, closing and quitting are immediate.
+    s.dirty = false;
+    assert!(matches!(
+        on_quit_request(&mut s, &mut tx),
+        QuitResponse::Quit
+    ));
+}
+
+#[test]
+fn autosave_mode_switches_notes_without_a_prompt() {
+    let mut s = State::demo();
+    let mut tx = Tx::default();
+    assert!(s.auto_save);
+    let selected = s.selected_note.unwrap();
+    let target = s.notes.iter().find(|n| n.id != selected).unwrap().id;
+    s.content_changed(selected);
+    s.select_note(target, &mut tx);
+    assert_eq!(s.selected_note, Some(target));
+    assert!(s.dialog.is_none());
+
+    // Turning auto-save off keeps clean navigation immediate.
+    s.auto_save = false;
+    s.dirty = false;
+    let third = s.notes.iter().find(|n| n.id != target).unwrap().id;
+    s.select_note(third, &mut tx);
+    assert_eq!(s.selected_note, Some(third));
+    assert!(s.dialog.is_none());
+}
+
+#[test]
+fn auto_save_toggle_flips_the_preference() {
+    let mut s = State::demo();
+    assert!(s.auto_save);
+    s.toggle_auto_save();
+    assert!(!s.auto_save);
+    s.toggle_auto_save();
+    assert!(s.auto_save);
+}
+
+#[test]
+fn autosave_off_does_not_arm_the_save_timer() {
+    let mut s = State::demo();
+    let mut tx = Tx::default();
+    s.auto_save = false;
+    let id = s.selected_note.unwrap();
+    s.content_changed(id);
+    assert!(!poll(&mut s, 0.0, &mut tx));
+    assert!(s.save_due.is_none());
+    assert!(!s.save_in_flight);
+
+    // Turning auto-save back on lets the next poll arm the debounce without saving at once.
+    s.toggle_auto_save();
+    assert!(s.auto_save);
+    assert!(!poll(&mut s, 0.0, &mut tx));
+    assert!(s.save_due.is_some());
+    assert!(!s.save_in_flight);
+    assert!(!poll(&mut s, 0.2, &mut tx));
+    assert!(!s.save_in_flight);
+}
