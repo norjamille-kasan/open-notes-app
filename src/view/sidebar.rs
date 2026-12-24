@@ -1,6 +1,6 @@
 //! Left navigation: brand, repository sync control, search, the folder tree, and account footer.
 
-use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use crate::state::State;
 use crate::theme::{
@@ -100,6 +100,7 @@ pub fn sidebar(s: &State, dark: bool) -> El {
         .shrink()
         .h(32.0)
         .px(0.0)
+        .align_y(Align::Center)
         .fill(Color::TRANSPARENT)
         .focus_ring(0.0, 0.0, Color::TRANSPARENT)
         .on_edit(|s: &mut State| &mut s.search)

@@ -212,6 +212,7 @@ pub fn dialog_input_style(field: El, pal: Palette) -> El {
         .border(1.0, pal.line)
         .focus_border(pal.accent)
         .color(pal.ink)
+        .align_y(rune::Align::Center)
         .focus_ring(0.0, 0.0, Color::TRANSPARENT)
 }
 

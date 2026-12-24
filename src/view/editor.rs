@@ -170,6 +170,7 @@ fn note_sheet(s: &State, note: &Note, p: &Palette, now: i64) -> El {
                 .h(46.0)
                 .px(0.0)
                 .py(0.0)
+                .align_y(Align::Center)
                 .fill(Color::TRANSPARENT)
                 .focus_ring(0.0, 0.0, Color::TRANSPARENT)
                 .select_all_on_focus(true)
