@@ -1,5 +1,87 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # open-notes
 
-Created in [T3 Code](https://t3.codes).
+<img src="assets/icon.svg" width="64" height="64" alt="Open Notes icon">
+
+A minimal, Markdown-native note-taking app built with [Rune](https://github.com/anomalyco/rune).
+Notes stay as plain `.md` files and folders as directories in a private GitHub repository called
+`open-notes`. There is no database.
+
+![Open Notes in light mode](assets/screenshot-light.png)
+
+## What it does
+
+- **Detects your GitHub sign-in** through the GitHub CLI (`gh`). On first launch it finds the signed-in account, creates the private `open-notes` repository, adds a few starter notes, and pushes them. On later launches it opens the local checkout, pulls remote changes, and shows your notes.
+- **Rich text editor.** A calm paper sheet with a formatting toolbar for headings, bold, italic, underline, strikethrough, quotes, bullet and numbered lists, code blocks, and links. `Ctrl/⌘ + B`, `I`, and `U` work from the keyboard, and `Enter` starts a new paragraph.
+- **Folders that are real directories.** Create folders and subfolders, rename or delete them, and move notes between them. Empty folders are kept in Git with a `.gitkeep` file.
+- **Search** across titles and note bodies.
+- **Preview mode** for a read-only view of a note.
+- **Autosave to Git.** Edits settle for about a second, then become a commit and a push. Pending changes are flushed immediately on `Ctrl/⌘ + S`, on title submit, and before a manual sync. Conflicts with remote edits are reported in a banner without losing local work.
+- **Light and dark themes** that follow the system appearance.
+- **Keyboard shortcuts:** `Ctrl/⌘ N` new note, `Ctrl/⌘ F` search, `Ctrl/⌘ S` save now, `Ctrl/⌘ E` toggle preview.
+
+![Open Notes in dark mode](assets/screenshot-dark.png)
+
+## Requirements
+
+- Rust (edition 2024), built against Rune `dev` rev `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`.
+- [`gh`](https://cli.github.com) signed in (`gh auth login`), with Git credentials configured for GitHub (`gh auth setup-git` if Git cannot push). If the GitHub token lacks permission, `repo` scope is needed to create the repository.
+- On Linux: the usual Rune runtime libraries (`libxkbcommon`, `libwayland-client`, a Vulkan driver or the built-in CPU fallback).
+
+## Run
+
+```sh
+cargo run --release
+```
+
+The first launch creates the private `<your-github-login>/open-notes` repository for the account
+`gh` is signed in as, if it does not exist yet. Existing repositories are simply pulled and
+displayed.
+
+Local checkout location: `$XDG_DATA_HOME/open-notes/repo` (default
+`~/.local/share/open-notes/repo`). Set `OPEN_NOTES_DIR` to use a different checkout directory.
+
+## How storage works
+
+```
+open-notes/
+  Welcome.md
+  Ideas/
+    Reading list.md
+    Projects/
+      Open Notes.md
+```
+
+- One note is one `.md` file. The file name (without `.md`) is the note title; body formatting is stored as Markdown.
+- Rich-text marks map to Markdown (`**bold**`, `_italic_`, `<u>underline</u>`, `~~strike~~`, `` `code` ``, links, `#` headings, `>` quotes, lists, and fenced code blocks). Underline uses inline HTML because Markdown has no native underline.
+- A save writes changed files, removes renamed or deleted paths, commits with the GitHub account as author, rebases onto `origin/<default-branch>` if another machine pushed, and pushes.
+- A GitHub save is readable and editable anywhere, including directly on GitHub.
+
+## Verify
+
+```sh
+cargo test
+```
+
+The tests cover Markdown round-tripping with Rune's rich-text model, title and folder sanitization, search and folder filtering, save-operation planning, folder and note moves, and Git persistence against a local bare remote (including rebase onto a remote edit from another clone).
+
+Headless snapshots (no display server needed):
+
+```sh
+cargo run -- --scene ready --theme light --snap target/ready-light.png
+cargo run -- --scene ready --theme dark --snap target/ready-dark.png
+```
+
+Other scenes: `preview`, `dialog`, `new-folder`, `link`, `empty`, `welcome`, `error`, `loading`.
+`scripts/e2e.json` is a scripted input run (new note, type title and body) used with a temporary
+bare remote and `OPEN_NOTES_DIR`.
+
+## Layout
+
+| File | Purpose |
+| --- | --- |
+| `src/main.rs` | App spec, window setup, scenes, headless settle hook |
+| `src/state.rs` | Notes, folders, dialogs, autosave debounce, sync state machine |
+| `src/storage.rs` | GitHub account detection, repo setup, checkout, pull/rebase/commit/push |
+| `src/markdown.rs` | Rich `TextEdit` ⟷ Markdown conversion |
+| `src/theme.rs` | Palettes, type scale, line icons |
+| `src/view.rs` and `src/view/*` | Sidebar, note list, editor sheet, dialogs, onboarding, widgets |

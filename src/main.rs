@@ -1,0 +1,76 @@
+//! Open Notes: a minimal, Markdown-native notebook that lives in a GitHub repository.
+//!
+//! Notes are `.md` files and folders are directories in the private `open-notes` repository of
+//! the machine's signed-in GitHub account. The editor is a rich-text surface over Rune's
+//! `TextEdit`; saves are converted to Markdown, committed, and pushed in the background.
+
+#![forbid(unsafe_code)]
+
+mod markdown;
+mod state;
+mod storage;
+mod theme;
+mod view;
+
+use std::time::Duration;
+
+use rune::AppSpec;
+
+use crate::state::State;
+
+type Scene = (&'static str, fn(&mut State));
+
+fn scenes() -> &'static [Scene] {
+    &[
+        ("ready", |s| *s = State::demo()),
+        ("empty", |s| *s = State::demo_empty()),
+        ("preview", |s| {
+            *s = State::demo();
+            s.toggle_preview();
+        }),
+        ("dialog", |s| {
+            *s = State::demo();
+            s.open_move_dialog();
+        }),
+        ("new-folder", |s| {
+            *s = State::demo();
+            s.open_new_folder_dialog();
+        }),
+        ("link", |s| {
+            *s = State::demo();
+            s.open_link_dialog();
+        }),
+        ("welcome", |s| {
+            *s = State::scene_auth(
+                "GitHub CLI is not signed in. Run  gh auth login  in a terminal, then press Try again.",
+            );
+        }),
+        ("error", |s| {
+            *s = State::scene_error(
+                "Couldn't reach GitHub. Check your network connection, then press Try again.",
+            );
+        }),
+        ("loading", |s| {
+            *s = State::scene_loading();
+        }),
+    ]
+}
+
+pub fn spec() -> AppSpec<State> {
+    AppSpec {
+        scenes: scenes(),
+        min_size: Some((1040.0, 640.0)),
+        setup: Some(|s: &mut State, waker| {
+            s.attach_waker(waker);
+            s.start_boot();
+        }),
+        poll: Some(state::poll),
+        ..AppSpec::new("Open Notes", (1280.0, 820.0), State::default, view::view)
+    }
+}
+
+fn main() {
+    rune::App::new(spec())
+        .settle_ready(Duration::from_secs(30), |s: &State| s.is_settled())
+        .run();
+}

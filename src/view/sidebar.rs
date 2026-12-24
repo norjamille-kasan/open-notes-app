@@ -1,0 +1,402 @@
+//! Left navigation: brand, repository sync control, search, the folder tree, and account footer.
+
+use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, row, text, text_input};
+
+use crate::state::State;
+use crate::theme::{
+    CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FOLDER_OPEN, NOTE, PLUS, REFRESH, SEARCH, X,
+    icon_path, palette, type_,
+};
+use crate::view::widgets::{brand_mark, icon_button, initials, status_dot};
+
+pub fn sidebar(s: &State, dark: bool) -> El {
+    let p = palette(dark);
+    let total = s.total_count();
+    let account_name = s
+        .account
+        .as_ref()
+        .map(|a| a.display_name().to_string())
+        .unwrap_or_else(|| "GitHub".into());
+    let login = s
+        .account
+        .as_ref()
+        .map(|a| a.login.clone())
+        .unwrap_or_default();
+
+    let brand = row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(brand_mark(p, 34.0))
+        .child(
+            col()
+                .gap(1.0)
+                .grow(1.0)
+                .shrink()
+                .child(
+                    text("Open Notes")
+                        .font(type_::BRAND)
+                        .color(p.ink)
+                        .truncate(),
+                )
+                .child(
+                    text("MARKDOWN NOTEBOOK")
+                        .font(type_::SECTION)
+                        .color(p.ink_faint)
+                        .truncate(),
+                ),
+        );
+
+    let status_color = sync_color(s, &p);
+    let status_text = s.sync_label();
+    let repo_pill = row()
+        .key("repo-pill")
+        .role("button")
+        .label("Sync with GitHub")
+        .help(format!("Sync {}", s.repo_slug()))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(48.0)
+        .px(11.0)
+        .gap(10.0)
+        .center_y()
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.line_soft)
+        .hover_fill(p.ink.alpha(0.06))
+        .press_fill(p.ink.alpha(0.10))
+        .press_scale(0.99)
+        .focus_ring(2.0, 1.0, p.accent)
+        .on_press(|s: &mut State, _tx: &mut Tx| s.sync_now())
+        .child(status_dot(status_color, 8.0))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(2.0)
+                .child(
+                    text(crate::storage::REPO_NAME)
+                        .font(type_::MONO)
+                        .color(p.ink)
+                        .truncate(),
+                )
+                .child(
+                    text(status_text)
+                        .font(type_::SMALL)
+                        .color(p.ink_soft)
+                        .truncate(),
+                ),
+        )
+        .child(icon_path(REFRESH, 15.0, p.ink_faint));
+
+    let search_inner = text_input(&s.search, type_::LABEL)
+        .key("search-input")
+        .label("Search notes")
+        .placeholder("Search notes", p.ink_faint)
+        .color(p.ink)
+        .grow(1.0)
+        .shrink()
+        .h(32.0)
+        .px(0.0)
+        .fill(Color::TRANSPARENT)
+        .focus_ring(0.0, 0.0, Color::TRANSPARENT)
+        .on_edit(|s: &mut State| &mut s.search)
+        .on_input_change(|s: &mut State, _tx| s.selection_changed());
+    let mut search_box = row()
+        .key("search-box")
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .gap(7.0)
+        .center_y()
+        .radius(10.0)
+        .fill(p.card)
+        .border(1.0, p.line_soft)
+        .child(icon_path(SEARCH, 15.0, p.ink_faint))
+        .child(search_inner);
+    if s.has_search() {
+        search_box = search_box.child(
+            el().key("search-clear")
+                .role("button")
+                .label("Clear search")
+                .help("Clear search")
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .size(22.0, 22.0)
+                .center()
+                .radius(6.0)
+                .hover_fill(p.ink.alpha(0.08))
+                .focus_ring(2.0, 1.0, p.accent)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.search.replace_text("");
+                    s.selection_changed();
+                    tx.focus("search-input", true);
+                })
+                .child(icon_path(X, 13.0, p.ink_faint)),
+        );
+    }
+
+    let folder_header = row()
+        .w_full()
+        .px(20.0)
+        .pt(14.0)
+        .pb(4.0)
+        .center_y()
+        .justify_between()
+        .child(text("FOLDERS").font(type_::SECTION).color(p.ink_faint))
+        .child(icon_button(
+            "new-folder",
+            PLUS,
+            "New folder",
+            p,
+            false,
+            |s, _tx| s.open_new_folder_dialog(),
+        ));
+
+    let mut tree = col().key("folder-tree").w_full().gap(1.0);
+    let all_selected = s.selected_folder.is_none();
+    let all_row = row()
+        .key("folder-all")
+        .role("button")
+        .label(format!("All notes, {total} notes"))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if all_selected {
+            p.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if all_selected {
+            p.accent_soft
+        } else {
+            p.ink.alpha(0.05)
+        })
+        .press_fill(p.ink.alpha(0.09))
+        .focus_ring(2.0, 1.0, p.accent)
+        .on_press(|s: &mut State, tx: &mut Tx| s.select_folder(None, tx))
+        .child(icon_path(
+            NOTE,
+            15.0,
+            if all_selected { p.accent } else { p.ink_soft },
+        ))
+        .child(
+            text("All notes")
+                .font(if all_selected {
+                    type_::LABEL_STRONG
+                } else {
+                    type_::LABEL
+                })
+                .color(if all_selected { p.accent } else { p.ink_soft })
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(
+            text(total.to_string())
+                .font(type_::TINY)
+                .color(if all_selected { p.accent } else { p.ink_faint }),
+        );
+    tree = tree.child(all_row);
+
+    for (folder, depth, has_children) in s.visible_folders() {
+        let folder_owned = folder.to_string();
+        let selected = s.selected_folder.as_deref() == Some(folder);
+        let collapsed = s.collapsed.contains(folder);
+        let name = folder.rsplit('/').next().unwrap_or(folder).to_string();
+        let count = s.folder_count(folder);
+        let indent = 8.0 + depth as f32 * 14.0;
+        let fg = if selected { p.accent } else { p.ink_soft };
+        let row_fill = if selected {
+            p.accent_soft
+        } else {
+            Color::TRANSPARENT
+        };
+
+        let chevron: El = if has_children {
+            let f = folder_owned.clone();
+            let glyph = if collapsed {
+                CHEVRON_RIGHT
+            } else {
+                CHEVRON_DOWN
+            };
+            el().key(format!("collapse-{folder}"))
+                .role("button")
+                .label(if collapsed {
+                    format!("Expand {name}")
+                } else {
+                    format!("Collapse {name}")
+                })
+                .cursor(Cursor::Pointer)
+                .size(18.0, 18.0)
+                .center()
+                .radius(5.0)
+                .hover_fill(p.ink.alpha(0.08))
+                .on_press(move |s: &mut State| s.toggle_collapsed(&f))
+                .child(icon_path(glyph, 12.0, p.ink_faint))
+        } else {
+            el().size(18.0, 18.0)
+        };
+
+        let f = folder_owned.clone();
+        let folder_row = row()
+            .key(format!("folder-{folder}"))
+            .role("button")
+            .label(format!("{name}, {count} notes"))
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(32.0)
+            .pl(indent)
+            .pr(8.0)
+            .gap(5.0)
+            .center_y()
+            .radius(8.0)
+            .fill(row_fill)
+            .hover_fill(if selected {
+                p.accent_soft
+            } else {
+                p.ink.alpha(0.05)
+            })
+            .press_fill(p.ink.alpha(0.09))
+            .focus_ring(2.0, 1.0, p.accent)
+            .on_press(move |s: &mut State, tx: &mut Tx| s.select_folder(Some(f.clone()), tx))
+            .child(chevron)
+            .child(icon_path(
+                if selected || (has_children && !collapsed) {
+                    FOLDER_OPEN
+                } else {
+                    FOLDER
+                },
+                15.0,
+                fg,
+            ))
+            .child(
+                text(name)
+                    .font(if selected {
+                        type_::LABEL_STRONG
+                    } else {
+                        type_::LABEL
+                    })
+                    .color(fg)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(
+                text(if count == 0 {
+                    String::new()
+                } else {
+                    count.to_string()
+                })
+                .font(type_::TINY)
+                .color(if selected { p.accent } else { p.ink_faint }),
+            );
+        tree = tree.child(folder_row);
+    }
+
+    let scroll = col()
+        .key("sidebar-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .px(10.0)
+        .pt(2.0)
+        .pb(8.0)
+        .child(tree);
+
+    let footer = row()
+        .key("account-footer")
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line_soft)
+        .child(
+            el().size(32.0, 32.0)
+                .radius(16.0)
+                .fill(p.ink)
+                .center()
+                .child(
+                    text(initials(&account_name))
+                        .font(type_::TINY)
+                        .color(p.sheet),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(1.0)
+                .child(
+                    text(account_name)
+                        .font(type_::LABEL_STRONG)
+                        .color(p.ink)
+                        .truncate(),
+                )
+                .child(
+                    text(if login.is_empty() {
+                        "Not connected".to_string()
+                    } else {
+                        format!("@{login}")
+                    })
+                    .font(type_::SMALL)
+                    .color(p.ink_faint)
+                    .truncate(),
+                ),
+        )
+        .child(
+            el().size(24.0, 24.0)
+                .radius(12.0)
+                .fill(p.ok.alpha(0.14))
+                .center()
+                .help("Connected to GitHub")
+                .child(icon_path(CHECK, 13.0, p.ok)),
+        );
+
+    col()
+        .key("sidebar")
+        .w(248.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(p.sidebar)
+        .border_sides([0.0, 1.0, 0.0, 0.0], p.line)
+        .child(
+            col()
+                .w_full()
+                .px(16.0)
+                .pt(18.0)
+                .gap(12.0)
+                .child(brand)
+                .child(repo_pill)
+                .child(search_box),
+        )
+        .child(folder_header)
+        .child(scroll)
+        .child(footer)
+}
+
+fn sync_color(s: &State, p: &crate::theme::Palette) -> Color {
+    if s.save_error.is_some() || s.sync_error.is_some() {
+        p.danger
+    } else if s.syncing || s.saving {
+        p.accent
+    } else if s.dirty {
+        p.warn
+    } else {
+        p.ok
+    }
+}

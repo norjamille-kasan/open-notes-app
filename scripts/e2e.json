@@ -1,0 +1,11 @@
+{
+  "events": [
+    {"t": 0.6, "type": "tap", "x": 400, "y": 95},
+    {"t": 0.9, "type": "type", "text": "Trip notes", "every": 0.02},
+    {"t": 1.4, "type": "key", "name": "Enter"},
+    {"t": 1.8, "type": "type", "text": "Packing list for the coast.", "every": 0.02},
+    {"t": 2.5, "type": "key", "name": "Enter"},
+    {"t": 2.7, "type": "type", "text": "Warm sweater and a notebook.", "every": 0.02},
+    {"t": 3.4, "type": "mark", "name": "typed"}
+  ]
+}

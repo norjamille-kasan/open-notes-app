@@ -1,0 +1,1372 @@
+//! Application state and the pure operations the views invoke.
+//!
+//! Notes and folders are held in memory for instant UI, while GitHub persistence runs off-thread
+//! through `rune::Latest`. Every mutation marks affected notes dirty; `poll` debounces edits and
+//! hands a batch of filesystem operations to storage.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use rune::{Block, Latest, Mark, TextEdit, Tx, Waker};
+
+use crate::markdown;
+use crate::storage::{self, Account, BootData, FileData, Op, PersistJob, StorageError};
+
+pub const AUTOSAVE_DELAY_SECS: f64 = 1.1;
+
+pub enum Phase {
+    Loading,
+    Auth(String),
+    Error(String),
+    Ready,
+}
+
+pub struct Note {
+    pub id: u64,
+    pub folder: String,
+    pub path: String,
+    pub remote_path: Option<String>,
+    pub title: TextEdit,
+    pub edit: TextEdit,
+    pub snippet: String,
+    pub words: usize,
+    pub updated_ms: i64,
+    pub dirty: bool,
+    pub rev: u64,
+}
+
+impl Note {
+    pub fn display_title(&self) -> String {
+        let t = self.title.text.trim();
+        if t.is_empty() {
+            "Untitled".into()
+        } else {
+            t.to_string()
+        }
+    }
+}
+
+pub enum Dialog {
+    NewFolder {
+        parent: String,
+        name: TextEdit,
+        error: Option<String>,
+    },
+    RenameFolder {
+        folder: String,
+        name: TextEdit,
+        error: Option<String>,
+    },
+    DeleteFolder {
+        folder: String,
+        count: usize,
+    },
+    DeleteNote {
+        note_id: u64,
+        title: String,
+    },
+    MoveNote {
+        note_id: u64,
+    },
+    Link {
+        url: TextEdit,
+        error: Option<String>,
+    },
+}
+
+struct SentNote {
+    id: u64,
+    path: String,
+    rev: u64,
+}
+
+pub struct State {
+    // Connection
+    pub phase: Phase,
+    pub account: Option<Account>,
+    pub branch: String,
+    pub boot: Latest<Result<BootData, StorageError>>,
+    pub persist: Latest<Result<(), StorageError>>,
+    pub refresh: Latest<Result<BootData, StorageError>>,
+    pub boot_started: bool,
+
+    // Library
+    pub notes: Vec<Note>,
+    pub folders: BTreeSet<String>,
+    pub selected_folder: Option<String>,
+    pub selected_note: Option<u64>,
+    pub collapsed: BTreeSet<String>,
+    pub search: TextEdit,
+    pub preview: bool,
+    pub dialog: Option<Dialog>,
+    pub next_id: u64,
+
+    // Persistence
+    pending_ops: Vec<Op>,
+    pending_deletes: Vec<String>,
+    pub dirty: bool,
+    save_due: Option<f64>,
+    save_in_flight: bool,
+    pub saving: bool,
+    pub save_error: Option<String>,
+    inflight_notes: Vec<SentNote>,
+    inflight_ops_len: usize,
+    inflight_deletes_len: usize,
+    sync_after_save: bool,
+    pub syncing: bool,
+    pub sync_error: Option<String>,
+    pub last_saved_ms: i64,
+    pub selection_tick: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Loading,
+            account: None,
+            branch: String::new(),
+            boot: Latest::default(),
+            persist: Latest::default(),
+            refresh: Latest::default(),
+            boot_started: false,
+            notes: Vec::new(),
+            folders: BTreeSet::new(),
+            selected_folder: None,
+            selected_note: None,
+            collapsed: BTreeSet::new(),
+            search: TextEdit::new(""),
+            preview: false,
+            dialog: None,
+            next_id: 1,
+            pending_ops: Vec::new(),
+            pending_deletes: Vec::new(),
+            dirty: false,
+            save_due: None,
+            save_in_flight: false,
+            saving: false,
+            save_error: None,
+            inflight_notes: Vec::new(),
+            inflight_ops_len: 0,
+            inflight_deletes_len: 0,
+            sync_after_save: false,
+            syncing: false,
+            sync_error: None,
+            last_saved_ms: 0,
+            selection_tick: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path helpers (pure, unit tested)
+// ---------------------------------------------------------------------------
+
+pub fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/')
+        .map(|(folder, _)| folder)
+        .unwrap_or("")
+}
+
+pub fn file_name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+pub fn title_from_path(path: &str) -> String {
+    let name = file_name_of(path);
+    if name.len() >= 3 && name[name.len() - 3..].eq_ignore_ascii_case(".md") {
+        name[..name.len() - 3].to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn join_folder(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_string()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+pub fn sanitize_title(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    for ch in raw.trim().chars() {
+        let mapped = match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        };
+        if mapped == ' ' || mapped == '\t' {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+            }
+            last_space = true;
+        } else {
+            out.push(mapped);
+            last_space = false;
+        }
+    }
+    let mut out = out.trim().trim_matches('.').trim().to_string();
+    if out.starts_with('.') {
+        out = out.trim_start_matches('.').trim().to_string();
+    }
+    if out.chars().count() > 80 {
+        out = out
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+    }
+    if out.is_empty() {
+        "Untitled".into()
+    } else {
+        out
+    }
+}
+
+pub fn sanitize_folder_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = collapsed.trim_matches('.').trim().to_string();
+    if out.chars().count() > 60 {
+        out = out
+            .chars()
+            .take(60)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+    }
+    out
+}
+
+pub fn snippet_of(text: &str) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (idx, ch) in flat.chars().enumerate() {
+        if idx >= 140 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn word_count(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+fn unique_path_in(notes: &[Note], folder: &str, stem: &str, ignore_id: Option<u64>) -> String {
+    let mut n = 1;
+    loop {
+        let name = if n == 1 {
+            stem.to_string()
+        } else {
+            format!("{stem} {n}")
+        };
+        let candidate = join_folder(folder, &format!("{name}.md"));
+        let taken = notes.iter().any(|other| {
+            Some(other.id) != ignore_id && other.path.eq_ignore_ascii_case(&candidate)
+        });
+        if !taken {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn desired_path_for(notes: &[Note], note: &Note) -> String {
+    let stem = sanitize_title(&note.title.text);
+    unique_path_in(notes, &note.folder, &stem, Some(note.id))
+}
+
+fn note_from_file(id: u64, folder: String, file: FileData) -> Note {
+    let title = title_from_path(&file.path);
+    let edit = markdown::from_markdown(&file.content);
+    Note {
+        id,
+        folder,
+        path: file.path.clone(),
+        remote_path: Some(file.path),
+        title: TextEdit::new(title),
+        snippet: snippet_of(&edit.text),
+        words: word_count(&edit.text),
+        edit,
+        updated_ms: file.modified_ms,
+        dirty: false,
+        rev: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+impl State {
+    pub fn attach_waker(&self, waker: Waker) {
+        self.boot.set_waker(waker.clone());
+        self.persist.set_waker(waker.clone());
+        self.refresh.set_waker(waker);
+    }
+
+    pub fn start_boot(&mut self) {
+        if self.boot_started {
+            return;
+        }
+        self.boot_started = true;
+        self.boot.request((), |_| storage::boot());
+    }
+
+    pub fn retry_boot(&mut self) {
+        self.boot_started = true;
+        self.boot.request((), |_| storage::boot());
+    }
+
+    fn install_boot(&mut self, data: BootData, preserve: bool) {
+        let selected_path = if preserve {
+            self.selected_note
+                .and_then(|id| self.note(id).map(|n| n.path.clone()))
+        } else {
+            None
+        };
+        let keep_folder = if preserve {
+            self.selected_folder.clone()
+        } else {
+            None
+        };
+        self.account = Some(data.account);
+        self.branch = data.branch;
+        let mut folders: BTreeSet<String> = data.folders.into_iter().collect();
+        let mut notes = Vec::with_capacity(data.files.len());
+        for file in data.files {
+            let folder = folder_of(&file.path).to_string();
+            let mut parent = folder.as_str();
+            while !parent.is_empty() {
+                folders.insert(parent.to_string());
+                parent = folder_of(parent);
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            notes.push(note_from_file(id, folder, file));
+        }
+        self.notes = notes;
+        self.folders = folders;
+        self.selected_folder = keep_folder.filter(|f| self.folders.contains(f));
+        self.selected_note =
+            selected_path.and_then(|p| self.notes.iter().find(|n| n.path == p).map(|n| n.id));
+        if !preserve && self.selected_note.is_none() {
+            self.selected_note = self
+                .notes
+                .iter()
+                .find(|n| n.folder.is_empty() && n.display_title().eq_ignore_ascii_case("Welcome"))
+                .map(|n| n.id);
+        }
+        self.pending_ops.clear();
+        self.pending_deletes.clear();
+        self.collapsed.retain(|f| self.folders.contains(f));
+        self.dirty = false;
+        self.save_due = None;
+        self.save_error = None;
+        self.sync_after_save = false;
+        if !self.notes.iter().any(|n| Some(n.id) == self.selected_note) {
+            self.selected_note = None;
+        }
+        if self.selected_note.is_none() {
+            self.selected_note = self.visible_notes().first().map(|n| n.id);
+        }
+        if let Some(Dialog::MoveNote { note_id }) = &self.dialog
+            && !self.notes.iter().any(|n| n.id == *note_id)
+        {
+            self.dialog = None;
+        }
+    }
+
+    pub fn note(&self, id: u64) -> Option<&Note> {
+        self.notes.iter().find(|n| n.id == id)
+    }
+
+    pub fn selected(&self) -> Option<&Note> {
+        self.selected_note.and_then(|id| self.note(id))
+    }
+
+    pub fn visible_notes(&self) -> Vec<&Note> {
+        let query = self.search.text.trim().to_lowercase();
+        let mut out: Vec<&Note> = self
+            .notes
+            .iter()
+            .filter(|n| self.note_in_selected_folder(n))
+            .filter(|n| query.is_empty() || note_matches(n, &query))
+            .collect();
+        out.sort_by(|a, b| {
+            b.updated_ms.cmp(&a.updated_ms).then_with(|| {
+                a.title
+                    .text
+                    .to_lowercase()
+                    .cmp(&b.title.text.to_lowercase())
+            })
+        });
+        out
+    }
+
+    fn note_in_selected_folder(&self, note: &Note) -> bool {
+        match &self.selected_folder {
+            None => true,
+            Some(folder) => {
+                note.folder == *folder || note.folder.starts_with(&format!("{folder}/"))
+            }
+        }
+    }
+
+    pub fn folder_count(&self, folder: &str) -> usize {
+        let prefix = format!("{folder}/");
+        self.notes
+            .iter()
+            .filter(|n| n.folder == folder || n.folder.starts_with(&prefix))
+            .count()
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.notes.len()
+    }
+
+    /// Folders in tree order, skipping anything under a collapsed ancestor.
+    pub fn visible_folders(&self) -> Vec<(&str, usize, bool)> {
+        let mut out = Vec::new();
+        for folder in &self.folders {
+            if self.is_hidden_by_collapse(folder) {
+                continue;
+            }
+            let depth = folder.matches('/').count();
+            let has_children = self
+                .folders
+                .iter()
+                .any(|f| f.starts_with(&format!("{folder}/")));
+            out.push((folder.as_str(), depth, has_children));
+        }
+        out
+    }
+
+    fn is_hidden_by_collapse(&self, folder: &str) -> bool {
+        let mut cur = folder;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if self.collapsed.contains(parent) {
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    pub fn has_search(&self) -> bool {
+        !self.search.text.trim().is_empty()
+    }
+
+    // -----------------------------------------------------------------------
+    // Selection
+    // -----------------------------------------------------------------------
+
+    pub fn select_folder(&mut self, folder: Option<String>, tx: &mut Tx) {
+        self.selected_folder = folder;
+        if let Some(f) = &self.selected_folder
+            && !self.folders.contains(f)
+        {
+            self.selected_folder = None;
+        }
+        let current_visible = self
+            .selected_note
+            .is_some_and(|id| self.visible_notes().iter().any(|n| n.id == id));
+        if !current_visible {
+            self.selected_note = self.visible_notes().first().map(|n| n.id);
+        }
+        tx.instant();
+    }
+
+    pub fn select_note(&mut self, id: u64, tx: &mut Tx) {
+        if !self.notes.iter().any(|n| n.id == id) {
+            return;
+        }
+        self.selected_note = Some(id);
+        self.preview = false;
+        self.close_dialog(tx);
+        tx.focus("note-editor", false);
+    }
+
+    pub fn toggle_collapsed(&mut self, folder: &str) {
+        if self.collapsed.contains(folder) {
+            self.collapsed.remove(folder);
+        } else {
+            self.collapsed.insert(folder.to_string());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Editing
+    // -----------------------------------------------------------------------
+
+    fn mark_state_dirty(&mut self) {
+        self.dirty = true;
+        self.save_due = None;
+        if self.save_error.is_some() {
+            self.save_error = None;
+        }
+    }
+
+    fn touch_note(&mut self, id: u64, bump_time: bool) {
+        let now = storage::now_ms();
+        let mut found = false;
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
+            if bump_time && !note.dirty {
+                note.updated_ms = now;
+            }
+            note.dirty = true;
+            note.rev = note.rev.wrapping_add(1);
+            found = true;
+        }
+        if found {
+            self.mark_state_dirty();
+            self.selection_tick = self.selection_tick.wrapping_add(1);
+        }
+    }
+
+    pub fn content_changed(&mut self, id: u64) {
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
+            note.snippet = snippet_of(&note.edit.text);
+            note.words = word_count(&note.edit.text);
+        }
+        self.touch_note(id, true);
+    }
+
+    pub fn title_changed(&mut self, id: u64) {
+        self.touch_note(id, true);
+    }
+
+    pub fn selection_changed(&mut self) {
+        self.selection_tick = self.selection_tick.wrapping_add(1);
+    }
+
+    pub fn note_title_submitted(&mut self, tx: &mut Tx) {
+        tx.focus("note-editor", false);
+        self.save_now();
+    }
+
+    pub fn toggle_mark(&mut self, mark: Mark, tx: &mut Tx) {
+        let Some(id) = self.selected_note else { return };
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
+            note.edit.toggle_mark(mark);
+        }
+        self.touch_note(id, true);
+        tx.focus("note-editor", false);
+    }
+
+    pub fn toggle_block(&mut self, block: Block, tx: &mut Tx) {
+        let Some(id) = self.selected_note else { return };
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
+            note.edit.toggle_block(block);
+        }
+        self.touch_note(id, true);
+        tx.focus("note-editor", false);
+    }
+
+    // -----------------------------------------------------------------------
+    // Notes + folders
+    // -----------------------------------------------------------------------
+
+    pub fn new_note(&mut self, tx: &mut Tx) {
+        if !matches!(self.phase, Phase::Ready) {
+            return;
+        }
+        let folder = self.selected_folder.clone().unwrap_or_default();
+        let path = unique_path_in(&self.notes, &folder, "Untitled", None);
+        let id = self.next_id;
+        self.next_id += 1;
+        let note = Note {
+            id,
+            folder,
+            path,
+            remote_path: None,
+            title: TextEdit::new("Untitled"),
+            edit: markdown::from_markdown(""),
+            snippet: String::new(),
+            words: 0,
+            updated_ms: storage::now_ms(),
+            dirty: true,
+            rev: 1,
+        };
+        self.notes.insert(0, note);
+        self.search.replace_text("");
+        self.selected_note = Some(id);
+        self.preview = false;
+        self.dialog = None;
+        self.mark_state_dirty();
+        tx.instant();
+        tx.focus("note-title", true);
+    }
+
+    pub fn delete_note(&mut self, id: u64, tx: &mut Tx) {
+        let Some(pos) = self.notes.iter().position(|n| n.id == id) else {
+            return;
+        };
+        let removed = self.notes.remove(pos);
+        if let Some(path) = removed.remote_path
+            && !self.pending_deletes.contains(&path)
+        {
+            self.pending_deletes.push(path);
+        }
+        if self.selected_note == Some(id) {
+            self.selected_note = self.visible_notes().first().map(|n| n.id);
+            if self.selected_note.is_some() {
+                tx.focus("note-editor", false);
+            }
+        }
+        self.mark_state_dirty();
+    }
+
+    pub fn open_new_folder_dialog(&mut self) {
+        let parent = self.selected_folder.clone().unwrap_or_default();
+        self.dialog = Some(Dialog::NewFolder {
+            parent,
+            name: TextEdit::new(""),
+            error: None,
+        });
+    }
+
+    pub fn open_rename_folder_dialog(&mut self) {
+        let Some(folder) = self.selected_folder.clone() else {
+            return;
+        };
+        let name = folder.rsplit('/').next().unwrap_or(&folder).to_string();
+        self.dialog = Some(Dialog::RenameFolder {
+            folder,
+            name: TextEdit::new(name),
+            error: None,
+        });
+    }
+
+    pub fn open_delete_folder_dialog(&mut self) {
+        let Some(folder) = self.selected_folder.clone() else {
+            return;
+        };
+        let prefix = format!("{folder}/");
+        let count = self
+            .notes
+            .iter()
+            .filter(|n| n.folder == folder || n.folder.starts_with(&prefix))
+            .count();
+        self.dialog = Some(Dialog::DeleteFolder { folder, count });
+    }
+
+    pub fn open_delete_note_dialog(&mut self) {
+        let Some(note) = self.selected() else { return };
+        let note_id = note.id;
+        let title = note.display_title();
+        self.dialog = Some(Dialog::DeleteNote { note_id, title });
+    }
+
+    pub fn delete_note_now(&mut self, tx: &mut Tx) {
+        let Some(Dialog::DeleteNote { note_id, .. }) = &self.dialog else {
+            return;
+        };
+        let id = *note_id;
+        self.dialog = None;
+        self.delete_note(id, tx);
+    }
+
+    pub fn open_move_dialog(&mut self) {
+        let Some(note_id) = self.selected_note else {
+            return;
+        };
+        self.dialog = Some(Dialog::MoveNote { note_id });
+    }
+
+    pub fn open_link_dialog(&mut self) {
+        let Some(note) = self.selected() else { return };
+        let existing = note.edit.active_link().map(str::to_string);
+        let selected = note.edit.selected().trim().to_string();
+        let initial = existing
+            .or_else(|| {
+                if selected.starts_with("http://") || selected.starts_with("https://") {
+                    Some(selected)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        self.dialog = Some(Dialog::Link {
+            url: TextEdit::new(initial),
+            error: None,
+        });
+    }
+
+    pub fn close_dialog(&mut self, tx: &mut Tx) {
+        let had = self.dialog.take().is_some();
+        if had && self.selected_note.is_some() && matches!(self.phase, Phase::Ready) {
+            tx.focus("note-editor", false);
+        }
+    }
+
+    pub fn submit_new_folder(&mut self) {
+        let Some(Dialog::NewFolder {
+            parent,
+            name,
+            error,
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        let parent = parent.clone();
+        let raw = name.text.clone();
+        let cleaned = sanitize_folder_name(&raw);
+        if cleaned.is_empty() {
+            *error = Some("Give the folder a name.".into());
+            return;
+        }
+        let path = join_folder(&parent, &cleaned);
+        if self.folders.contains(&path) {
+            *error = Some("A folder with that name already exists here.".into());
+            return;
+        }
+        self.folders.insert(path.clone());
+        self.pending_ops
+            .push(Op::CreateFolder { path: path.clone() });
+        self.dialog = None;
+        self.selected_folder = Some(path);
+        self.selected_note = self.visible_notes().first().map(|n| n.id);
+        self.preview = false;
+        self.mark_state_dirty();
+    }
+
+    pub fn submit_rename_folder(&mut self) {
+        let Some(Dialog::RenameFolder {
+            folder,
+            name,
+            error,
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        let old = folder.clone();
+        let cleaned = sanitize_folder_name(&name.text);
+        if cleaned.is_empty() {
+            *error = Some("Give the folder a name.".into());
+            return;
+        }
+        let parent = folder_of(&old).to_string();
+        let new_path = join_folder(&parent, &cleaned);
+        if new_path == old {
+            self.dialog = None;
+            return;
+        }
+        if self.folders.contains(&new_path) {
+            *error = Some("A folder with that name already exists here.".into());
+            return;
+        }
+        let old_prefix = format!("{old}/");
+        self.folders = self
+            .folders
+            .iter()
+            .map(|f| {
+                if *f == old {
+                    new_path.clone()
+                } else if let Some(rest) = f.strip_prefix(&old_prefix) {
+                    format!("{new_path}/{rest}")
+                } else {
+                    f.clone()
+                }
+            })
+            .collect();
+        for note in &mut self.notes {
+            if note.folder == old {
+                note.folder = new_path.clone();
+                note.path = join_folder(&new_path, file_name_of(&note.path));
+                mark_note_path_changed(note);
+            } else if let Some(rest) = note.folder.strip_prefix(&old_prefix) {
+                let rest = rest.to_string();
+                note.folder = format!("{new_path}/{rest}");
+                note.path = join_folder(&note.folder, file_name_of(&note.path));
+                mark_note_path_changed(note);
+            }
+        }
+        self.pending_ops.push(Op::RenameFolder {
+            old: old.clone(),
+            new: new_path.clone(),
+        });
+        if let Some(sel) = &self.selected_folder {
+            if *sel == old {
+                self.selected_folder = Some(new_path);
+            } else if let Some(rest) = sel.strip_prefix(&old_prefix) {
+                let rest = rest.to_string();
+                self.selected_folder = Some(format!("{new_path}/{rest}"));
+            }
+        }
+        self.dialog = None;
+        self.mark_state_dirty();
+    }
+
+    pub fn delete_folder_now(&mut self, tx: &mut Tx) {
+        let Some(Dialog::DeleteFolder { folder, .. }) = &self.dialog else {
+            return;
+        };
+        let folder = folder.clone();
+        let prefix = format!("{folder}/");
+        let removed: Vec<u64> = self
+            .notes
+            .iter()
+            .filter(|n| n.folder == folder || n.folder.starts_with(&prefix))
+            .map(|n| n.id)
+            .collect();
+        self.notes
+            .retain(|n| !(n.folder == folder || n.folder.starts_with(&prefix)));
+        self.folders
+            .retain(|f| *f != folder && !f.starts_with(&prefix));
+        self.pending_ops.push(Op::DeleteFolder {
+            path: folder.clone(),
+        });
+        if let Some(sel) = &self.selected_folder
+            && (*sel == folder || sel.starts_with(&prefix))
+        {
+            self.selected_folder = None;
+        }
+        if self.selected_note.is_some_and(|id| removed.contains(&id)) {
+            self.selected_note = None;
+            self.selected_note = self.visible_notes().first().map(|n| n.id);
+        }
+        self.dialog = None;
+        self.mark_state_dirty();
+        let _ = tx;
+    }
+
+    pub fn move_note_to(&mut self, note_id: u64, folder: String) {
+        let folder = if folder.is_empty() || self.folders.contains(&folder) {
+            folder
+        } else {
+            return;
+        };
+        let mut moved = false;
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == note_id)
+            && note.folder != folder
+        {
+            note.folder = folder.clone();
+            note.path = join_folder(&folder, file_name_of(&note.path));
+            mark_note_path_changed(note);
+            moved = true;
+        }
+        if moved {
+            self.mark_state_dirty();
+            let still_visible = self
+                .notes
+                .iter()
+                .find(|n| n.id == note_id)
+                .is_some_and(|n| self.note_in_selected_folder(n));
+            if self.selected_note == Some(note_id) && !still_visible {
+                self.selected_note = self.visible_notes().first().map(|n| n.id);
+            }
+        }
+        self.dialog = None;
+    }
+
+    pub fn submit_link(&mut self) {
+        let Some(Dialog::Link { url, error }) = &mut self.dialog else {
+            return;
+        };
+        let raw = url.text.trim().to_string();
+        if raw.is_empty() {
+            *error = Some("Enter a web address.".into());
+            return;
+        }
+        let normalized = if raw.starts_with("http://")
+            || raw.starts_with("https://")
+            || raw.starts_with("mailto:")
+        {
+            raw
+        } else {
+            format!("https://{raw}")
+        };
+        let Some(id) = self.selected_note else { return };
+        self.dialog = None;
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
+            note.edit.set_link(Some(&normalized));
+        }
+        self.touch_note(id, true);
+    }
+
+    pub fn remove_link(&mut self) {
+        let Some(id) = self.selected_note else { return };
+        self.dialog = None;
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
+            note.edit.set_link(None);
+        }
+        self.touch_note(id, true);
+    }
+
+    pub fn toggle_preview(&mut self) {
+        self.preview = !self.preview;
+    }
+
+    // -----------------------------------------------------------------------
+    // Persistence + sync
+    // -----------------------------------------------------------------------
+
+    /// Turn the in-memory library into filesystem operations. Updates each dirty note's desired
+    /// path (sanitized title + folder, de-duplicated) before snapshotting its Markdown content.
+    fn collect_save_ops(&mut self) -> (Vec<Op>, Vec<SentNote>) {
+        let mut ops: Vec<Op> = self.pending_ops.clone();
+        for path in &self.pending_deletes {
+            ops.push(Op::DeleteNote { path: path.clone() });
+        }
+        let desired: Vec<String> = self
+            .notes
+            .iter()
+            .map(|n| desired_path_for(&self.notes, n))
+            .collect();
+        let mut sent = Vec::new();
+        for (note, new_path) in self.notes.iter_mut().zip(desired) {
+            let path_changed = note.remote_path.as_deref() != Some(new_path.as_str());
+            if note.dirty || path_changed {
+                note.path = new_path.clone();
+                let content = markdown::to_markdown(&note.edit);
+                ops.push(Op::SaveNote {
+                    old_path: note.remote_path.clone(),
+                    new_path: new_path.clone(),
+                    content,
+                });
+                sent.push(SentNote {
+                    id: note.id,
+                    path: new_path,
+                    rev: note.rev,
+                });
+            }
+        }
+        (ops, sent)
+    }
+
+    fn start_save(&mut self) -> bool {
+        if self.save_in_flight || !matches!(self.phase, Phase::Ready) {
+            return false;
+        }
+        self.save_due = None;
+        let (ops, sent) = self.collect_save_ops();
+        if ops.is_empty() {
+            self.dirty = false;
+            self.save_due = None;
+            return false;
+        }
+        let author = self.account.clone().unwrap_or(Account {
+            login: "open-notes".into(),
+            name: "Open Notes".into(),
+        });
+        self.inflight_notes = sent;
+        self.inflight_ops_len = self.pending_ops.len();
+        self.inflight_deletes_len = self.pending_deletes.len();
+        self.save_in_flight = true;
+        self.saving = true;
+        self.save_error = None;
+        let job = PersistJob { author, ops };
+        self.persist.request((), move |_| storage::persist(job));
+        true
+    }
+
+    /// Flush pending changes immediately (Cmd+S, switching actions that need the repo clean).
+    pub fn save_now(&mut self) -> bool {
+        if !matches!(self.phase, Phase::Ready) {
+            return false;
+        }
+        if self.save_error.is_some() {
+            self.save_error = None;
+        }
+        if self.save_in_flight {
+            return false;
+        }
+        self.dirty = true;
+        self.start_save()
+    }
+
+    pub fn retry_pending(&mut self) {
+        if self.save_in_flight || self.syncing {
+            return;
+        }
+        if self.save_error.is_some()
+            || self.dirty
+            || !self.pending_ops.is_empty()
+            || !self.pending_deletes.is_empty()
+        {
+            self.save_error = None;
+            self.sync_error = None;
+            self.dirty = true;
+            self.start_save();
+        } else if self.sync_error.is_some() {
+            self.begin_refresh_now();
+        }
+    }
+
+    pub fn sync_now(&mut self) {
+        if self.syncing {
+            return;
+        }
+        self.sync_error = None;
+        if self.save_in_flight || self.saving {
+            self.sync_after_save = true;
+            return;
+        }
+        if self.save_error.is_some() {
+            self.save_error = None;
+            self.dirty = true;
+        }
+        if self.dirty || !self.pending_ops.is_empty() || !self.pending_deletes.is_empty() {
+            self.sync_after_save = true;
+            if !self.start_save() {
+                self.sync_after_save = false;
+                self.begin_refresh_now();
+            }
+            return;
+        }
+        self.begin_refresh_now();
+    }
+
+    fn begin_refresh_now(&mut self) {
+        if self.syncing || !matches!(self.phase, Phase::Ready) {
+            return;
+        }
+        self.syncing = true;
+        self.sync_error = None;
+        self.refresh.request((), |_| storage::refresh());
+    }
+
+    fn finish_save(&mut self, res: Result<(), StorageError>) {
+        self.saving = false;
+        self.save_in_flight = false;
+        let sent = std::mem::take(&mut self.inflight_notes);
+        let ops_len = std::mem::take(&mut self.inflight_ops_len);
+        let del_len = std::mem::take(&mut self.inflight_deletes_len);
+        match res {
+            Ok(()) => {
+                self.save_error = None;
+                self.last_saved_ms = storage::now_ms();
+                if ops_len > 0 {
+                    let n = ops_len.min(self.pending_ops.len());
+                    self.pending_ops.drain(..n);
+                }
+                if del_len > 0 {
+                    let n = del_len.min(self.pending_deletes.len());
+                    self.pending_deletes.drain(..n);
+                }
+                for saved in sent {
+                    if let Some(note) = self.notes.iter_mut().find(|n| n.id == saved.id) {
+                        note.remote_path = Some(saved.path.clone());
+                        if note.rev == saved.rev {
+                            note.dirty = false;
+                        }
+                    } else {
+                        // The note was deleted while this save was in flight; remove its file next.
+                        if !self.pending_deletes.contains(&saved.path) {
+                            self.pending_deletes.push(saved.path);
+                        }
+                    }
+                }
+                let notes_dirty = self
+                    .notes
+                    .iter()
+                    .any(|n| n.dirty || n.remote_path.as_deref() != Some(n.path.as_str()));
+                self.dirty =
+                    notes_dirty || !self.pending_ops.is_empty() || !self.pending_deletes.is_empty();
+                self.save_due = None;
+                if !self.dirty && self.sync_after_save {
+                    self.sync_after_save = false;
+                    self.begin_refresh_now();
+                }
+            }
+            Err(err) => {
+                self.save_error = Some(err.message().to_string());
+                self.dirty = true;
+                self.save_due = None;
+                self.sync_after_save = false;
+            }
+        }
+    }
+
+    fn finish_refresh(&mut self, res: Result<BootData, StorageError>) {
+        self.syncing = false;
+        match res {
+            Ok(data) => {
+                if self.dirty
+                    || self.save_in_flight
+                    || !self.pending_ops.is_empty()
+                    || !self.pending_deletes.is_empty()
+                {
+                    self.sync_after_save = true;
+                    return;
+                }
+                self.sync_error = None;
+                self.install_boot(data, true);
+                self.last_saved_ms = storage::now_ms();
+            }
+            Err(err) => {
+                self.sync_error = Some(err.message().to_string());
+                if self.sync_after_save {
+                    self.sync_after_save = false;
+                }
+            }
+        }
+    }
+
+    /// Status label for the repository pill and editor footer.
+    pub fn sync_label(&self) -> &'static str {
+        if self.syncing {
+            "Syncing…"
+        } else if self.saving {
+            "Saving…"
+        } else if self.save_error.is_some() || self.sync_error.is_some() {
+            "Sync issue"
+        } else if self.dirty {
+            "Unsaved changes"
+        } else {
+            "Synced"
+        }
+    }
+
+    pub fn repo_slug(&self) -> String {
+        let login = self
+            .account
+            .as_ref()
+            .map(|a| a.login.as_str())
+            .unwrap_or("you");
+        format!("{login}/{}", storage::REPO_NAME)
+    }
+
+    /// True when no background work or unsaved edits are pending (used by headless `--settle`).
+    pub fn is_settled(&self) -> bool {
+        !matches!(self.phase, Phase::Loading)
+            && (self.save_error.is_some()
+                || self.sync_error.is_some()
+                || (!self.dirty && !self.saving && !self.save_in_flight && !self.syncing))
+    }
+}
+
+fn mark_note_path_changed(note: &mut Note) {
+    note.dirty = true;
+    note.rev = note.rev.wrapping_add(1);
+}
+
+fn note_matches(note: &Note, query: &str) -> bool {
+    if note.title.text.to_lowercase().contains(query) {
+        return true;
+    }
+    note.edit.text.to_lowercase().contains(query)
+}
+
+// ---------------------------------------------------------------------------
+// Poll: deliver background results and run the autosave debounce
+// ---------------------------------------------------------------------------
+
+pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Some(res) = s.boot.take() {
+        changed = true;
+        match res {
+            Ok(data) => {
+                s.install_boot(data, false);
+                s.phase = Phase::Ready;
+                s.last_saved_ms = storage::now_ms();
+            }
+            Err(err) => {
+                s.phase = match err {
+                    StorageError::Auth(m) => Phase::Auth(m),
+                    other => Phase::Error(other.message().to_string()),
+                };
+            }
+        }
+    }
+    if let Some(res) = s.persist.take() {
+        changed = true;
+        s.finish_save(res);
+    }
+    if let Some(res) = s.refresh.take() {
+        changed = true;
+        s.finish_refresh(res);
+    }
+    if matches!(s.phase, Phase::Ready) {
+        if s.dirty && !s.save_in_flight && s.save_error.is_none() {
+            match s.save_due {
+                None => {
+                    let delay = if s.sync_after_save {
+                        0.05
+                    } else {
+                        AUTOSAVE_DELAY_SECS
+                    };
+                    s.save_due = Some(now + delay);
+                    tx.wake_after(Duration::from_secs_f64(delay));
+                }
+                Some(due) if now + 0.0005 >= due => {
+                    s.save_due = None;
+                    if s.start_save() {
+                        changed = true;
+                    } else {
+                        s.dirty = false;
+                    }
+                }
+                Some(_) => {}
+            }
+        } else if !s.dirty {
+            s.save_due = None;
+        }
+    }
+    if changed {
+        tx.instant();
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Demo scenes for headless screenshots and docs
+// ---------------------------------------------------------------------------
+
+impl State {
+    pub fn demo() -> Self {
+        let mut s = State {
+            phase: Phase::Ready,
+            boot_started: true,
+            ..State::default()
+        };
+        s.account = Some(Account {
+            login: "octocat".into(),
+            name: "The Octocat".into(),
+        });
+        s.branch = "main".into();
+        let now = storage::now_ms();
+        s.folders = ["Ideas", "Work", "Journal", "Archive"]
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        let make = |id: &mut u64, folder: &str, title: &str, md: &str, ago_ms: i64| -> Note {
+            let nid = *id;
+            *id += 1;
+            let path = join_folder(folder, &format!("{title}.md"));
+            let edit = markdown::from_markdown(md);
+            Note {
+                id: nid,
+                folder: folder.to_string(),
+                path: path.clone(),
+                remote_path: Some(path),
+                title: TextEdit::new(title),
+                snippet: snippet_of(&edit.text),
+                words: word_count(&edit.text),
+                edit,
+                updated_ms: now - ago_ms,
+                dirty: false,
+                rev: 0,
+            }
+        };
+        let welcome = concat!(
+            "Open Notes is a calm place to think. Every note you write here is saved as a plain **Markdown** file in a private GitHub repository, so your words stay portable and versioned.\n\n",
+            "## A small ritual\n\n",
+            "- Click **New note** to start writing; it becomes a Markdown file in your repository.\n",
+            "- Use the toolbar to style headings, quotes, lists and code.\n",
+            "- Group related notes into folders in the sidebar.\n",
+            "- Every change is committed and pushed for you after a short pause.\n\n",
+            "> Good notes are less about capturing everything and more about keeping what matters.\n\n",
+            "## Under the hood\n\n",
+            "Notes live in `octocat/open-notes` as `.md` files. Folders are directories, so you can read, edit, or clone them anywhere.\n\n",
+            "```text\nopen-notes/\n  Welcome.md\n  Ideas/\n    Reading list.md\n  Work/\n    Launch checklist.md\n```\n",
+        );
+        let reading = concat!(
+            "Books and essays worth returning to.\n\n",
+            "## On the shelf\n\n",
+            "- *The Creative Act* — Rick Rubin\n",
+            "- *Thinking in Systems* — Donella Meadows\n",
+            "- *Several Short Sentences About Writing* — Verlyn Klinkenborg\n\n",
+            "## To find\n\n",
+            "1. Something on slow productivity.\n",
+            "2. A good essay about keeping a commonplace book.\n",
+        );
+        let launch = concat!(
+            "## This week\n\n",
+            "- Final pass on the welcome note\n",
+            "- Organize loose notes into *Work*\n",
+            "- Share the repository with the team\n\n",
+            "**Owner:** The Octocat  \n",
+            "**Status:** On track\n",
+        );
+        let journal = concat!(
+            "A quiet morning with coffee and a blank page.\n\n",
+            "The best part of writing notes by hand used to be the lack of ceremony. Open Notes tries to keep that feeling: open it, type, close it. The repository on GitHub is there when you want to look, but it never asks for attention.\n\n",
+            "> Make the common case effortless.\n",
+        );
+        s.notes = vec![
+            make(&mut s.next_id, "", "Welcome", welcome, 0),
+            make(
+                &mut s.next_id,
+                "Ideas",
+                "Reading list",
+                reading,
+                1000 * 60 * 42,
+            ),
+            make(
+                &mut s.next_id,
+                "Work",
+                "Launch checklist",
+                launch,
+                1000 * 60 * 60 * 5,
+            ),
+            make(
+                &mut s.next_id,
+                "Journal",
+                "Morning pages",
+                journal,
+                1000 * 60 * 60 * 26,
+            ),
+        ];
+        s.selected_note = s.notes.first().map(|n| n.id);
+        s.last_saved_ms = now;
+        s
+    }
+
+    pub fn scene_loading() -> Self {
+        State {
+            boot_started: true,
+            ..State::default()
+        }
+    }
+
+    pub fn scene_auth(message: impl Into<String>) -> Self {
+        let mut s = Self::scene_loading();
+        s.phase = Phase::Auth(message.into());
+        s
+    }
+
+    pub fn scene_error(message: impl Into<String>) -> Self {
+        let mut s = Self::scene_loading();
+        s.phase = Phase::Error(message.into());
+        s
+    }
+
+    pub fn demo_empty() -> Self {
+        let mut s = State {
+            phase: Phase::Ready,
+            boot_started: true,
+            ..State::default()
+        };
+        s.account = Some(Account {
+            login: "octocat".into(),
+            name: "The Octocat".into(),
+        });
+        s.branch = "main".into();
+        s.last_saved_ms = storage::now_ms();
+        s
+    }
+}
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;

@@ -1,0 +1,338 @@
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = env::temp_dir().join(format!("open-notes-test-{pid}-{tag}-{n}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn apply_ops_creates_edits_moves_and_deletes() {
+    let t = TempDir::new("ops");
+    let root = t.path();
+    let ops = vec![
+        Op::CreateFolder {
+            path: "Ideas".into(),
+        },
+        Op::SaveNote {
+            old_path: None,
+            new_path: "Ideas/First.md".into(),
+            content: "hello".into(),
+        },
+        Op::SaveNote {
+            old_path: Some("Ideas/First.md".into()),
+            new_path: "Ideas/Second.md".into(),
+            content: "renamed".into(),
+        },
+        Op::SaveNote {
+            old_path: None,
+            new_path: "Root.md".into(),
+            content: "root".into(),
+        },
+        Op::DeleteNote {
+            path: "Root.md".into(),
+        },
+        Op::CreateFolder {
+            path: "Empty".into(),
+        },
+        Op::RenameFolder {
+            old: "Ideas".into(),
+            new: "Projects".into(),
+        },
+        Op::SaveNote {
+            old_path: Some("Ideas/Second.md".into()),
+            new_path: "Projects/Second.md".into(),
+            content: "edited after folder rename".into(),
+        },
+    ];
+    apply_ops(root, &ops).unwrap();
+
+    assert!(!root.join("Root.md").exists());
+    assert!(root.join("Empty").join(".gitkeep").is_file());
+    assert!(!root.join("Ideas").exists());
+    let content = fs::read_to_string(root.join("Projects").join("Second.md")).unwrap();
+    assert_eq!(content, "edited after folder rename\n");
+
+    let (files, folders) = load_tree(root).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "Projects/Second.md");
+    assert!(folders.contains(&"Projects".to_string()));
+    assert!(folders.contains(&"Empty".to_string()));
+    assert!(!folders.contains(&"Root".to_string()));
+}
+
+#[test]
+fn saving_a_note_into_a_new_folder_removes_the_emptied_parent() {
+    let t = TempDir::new("move");
+    let root = t.path();
+    let ops = vec![
+        Op::SaveNote {
+            old_path: None,
+            new_path: "Work/Deep/Plan.md".into(),
+            content: "plan".into(),
+        },
+        Op::SaveNote {
+            old_path: Some("Work/Deep/Plan.md".into()),
+            new_path: "Plans/Plan.md".into(),
+            content: "plan".into(),
+        },
+    ];
+    apply_ops(root, &ops).unwrap();
+    assert!(root.join("Plans").join("Plan.md").is_file());
+    assert!(!root.join("Work").exists());
+}
+
+#[test]
+fn load_tree_skips_hidden_files_and_non_markdown() {
+    let t = TempDir::new("load");
+    let root = t.path();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git").join("config"), "x").unwrap();
+    fs::write(root.join(".secret.md"), "hidden").unwrap();
+    fs::create_dir_all(root.join("Notes")).unwrap();
+    fs::write(root.join("Notes").join("a.md"), "alpha").unwrap();
+    fs::write(root.join("Notes").join("b.txt"), "text").unwrap();
+    fs::write(root.join("README.MD"), "caps").unwrap();
+    let (files, folders) = load_tree(root).unwrap();
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["Notes/a.md", "README.MD"]);
+    assert_eq!(folders, vec!["Notes".to_string()]);
+    assert!(!folders.iter().any(|f| f.starts_with(".git")));
+}
+
+#[test]
+fn commit_message_reads_naturally() {
+    let save = |old: Option<&str>, new: &str| Op::SaveNote {
+        old_path: old.map(str::to_string),
+        new_path: new.into(),
+        content: String::new(),
+    };
+    assert_eq!(commit_message(&[save(None, "Ideas/Plan.md")]), "Add Plan");
+    assert_eq!(
+        commit_message(&[save(Some("Ideas/Plan.md"), "Ideas/Plan.md")]),
+        "Update Plan"
+    );
+    assert_eq!(
+        commit_message(&[save(Some("Ideas/Plan.md"), "Ideas/Roadmap.md")]),
+        "Rename Plan to Roadmap"
+    );
+    assert_eq!(
+        commit_message(&[save(Some("Ideas/Plan.md"), "Work/Plan.md")]),
+        "Move Plan to Work"
+    );
+    assert_eq!(
+        commit_message(&[save(None, "A.md"), save(None, "B.md")]),
+        "Update 2 notes"
+    );
+}
+
+#[test]
+fn commit_two_notes_and_read_them_back_with_history() {
+    let t = TempDir::new("git");
+    let root = t.path();
+    let account = Account {
+        login: "tester".into(),
+        name: "Test Er".into(),
+    };
+    let ops = vec![Op::SaveNote {
+        old_path: None,
+        new_path: "Journal/Day one.md".into(),
+        content: "Hello **world**.".into(),
+    }];
+    apply_ops(root, &ops).unwrap();
+    git(root, &["init", "-b", "main"]).unwrap();
+    assert!(commit_all(root, &account, "Add Day one").unwrap());
+    assert!(!commit_all(root, &account, "No changes").unwrap());
+    let log = git(root, &["log", "-1", "--pretty=%s%n%an <%ae>"]).unwrap();
+    assert!(log.contains("Add Day one"));
+    assert!(log.contains("Test Er <tester@users.noreply.github.com>"));
+
+    let (files, _) = load_tree(root).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].content, "Hello **world**.\n",
+        "content stays raw markdown"
+    );
+    assert!(
+        files[0].modified_ms > 0,
+        "commit timestamp came from git log"
+    );
+}
+
+#[test]
+fn safe_join_rejects_traversal() {
+    assert!(safe_join(Path::new("/tmp/x"), "../etc").is_err());
+    assert!(safe_join(Path::new("/tmp/x"), "a/../../b").is_err());
+    assert_eq!(
+        safe_join(Path::new("/tmp/x"), "/abs").unwrap(),
+        Path::new("/tmp/x").join("abs")
+    );
+    assert!(safe_join(Path::new("/tmp/x"), "a b/c.md").is_ok());
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    git(dir, args).unwrap_or_else(|e| panic!("git {args:?} in {} failed: {e}", dir.display()))
+}
+
+fn remote_file(bare: &Path, path: &str) -> String {
+    git_ok(bare, &["show", &format!("main:{path}")])
+}
+
+#[test]
+fn persist_pushes_new_notes_and_reconciles_remote_edits() {
+    let bare = TempDir::new("bare");
+    let bare_str = bare.path().to_string_lossy().into_owned();
+    git_ok(bare.path(), &["init", "--bare", "-b", "main"]);
+
+    let work = TempDir::new("work");
+    git_ok(work.path(), &["init", "-b", "main"]);
+    git_ok(work.path(), &["remote", "add", "origin", &bare_str]);
+    fs::write(work.path().join("Welcome.md"), "Hello from Open Notes.\n").unwrap();
+    let account = Account {
+        login: "tester".into(),
+        name: "Test Er".into(),
+    };
+    assert!(commit_all(work.path(), &account, "Open Notes: create notebook").unwrap());
+    push_with_recovery(work.path(), "main", &account).unwrap();
+
+    // A save batch creates a folder, adds a note, and renames an existing note into the folder.
+    let job = PersistJob {
+        author: account.clone(),
+        ops: vec![
+            Op::CreateFolder {
+                path: "Journal".into(),
+            },
+            Op::SaveNote {
+                old_path: None,
+                new_path: "Journal/Day one.md".into(),
+                content: "A **fresh** note.\n".into(),
+            },
+            Op::SaveNote {
+                old_path: Some("Welcome.md".into()),
+                new_path: "Journal/Welcome.md".into(),
+                content: "Hello from Open Notes, moved.\n".into(),
+            },
+        ],
+    };
+    persist_in(work.path(), &job).unwrap();
+
+    assert_eq!(
+        remote_file(bare.path(), "Journal/Day one.md"),
+        "A **fresh** note.\n"
+    );
+    assert_eq!(
+        remote_file(bare.path(), "Journal/Welcome.md"),
+        "Hello from Open Notes, moved.\n"
+    );
+    let tree = git_ok(bare.path(), &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(
+        !tree.lines().any(|l| l == "Welcome.md"),
+        "old path removed on rename:\n{tree}"
+    );
+    let log = git_ok(work.path(), &["log", "-1", "--pretty=%s"]);
+    assert_eq!(log.trim(), "Organize notes");
+    assert!(
+        git_ok(work.path(), &["status", "--porcelain"])
+            .trim()
+            .is_empty()
+    );
+
+    // Another machine edits a different note and pushes. Our next save must rebase onto it.
+    let cloner = TempDir::new("cloner");
+    let other = cloner.path().join("other");
+    git_ok(
+        cloner.path(),
+        &["clone", "--quiet", &bare_str, &other.to_string_lossy()],
+    );
+    fs::write(
+        other.join("Journal/Day one.md"),
+        "A **fresh** note.\n\nEdited elsewhere.\n",
+    )
+    .unwrap();
+    let other_account = Account {
+        login: "other".into(),
+        name: "Other Machine".into(),
+    };
+    assert!(commit_all(&other, &other_account, "Edit from another machine").unwrap());
+    push_with_recovery(&other, "main", &other_account).unwrap();
+
+    let job2 = PersistJob {
+        author: account.clone(),
+        ops: vec![
+            Op::SaveNote {
+                old_path: None,
+                new_path: "Ideas/Plan.md".into(),
+                content: "## Plan\n\n- [x] Sync from this machine\n".into(),
+            },
+            Op::SaveNote {
+                old_path: Some("Journal/Welcome.md".into()),
+                new_path: "Journal/Welcome.md".into(),
+                content: "Hello from Open Notes, edited locally.\n".into(),
+            },
+        ],
+    };
+    persist_in(work.path(), &job2).unwrap();
+
+    assert_eq!(
+        remote_file(bare.path(), "Journal/Day one.md"),
+        "A **fresh** note.\n\nEdited elsewhere.\n",
+        "remote edit survived the rebase and push"
+    );
+    assert_eq!(
+        remote_file(bare.path(), "Ideas/Plan.md"),
+        "## Plan\n\n- [x] Sync from this machine\n"
+    );
+    assert_eq!(
+        remote_file(bare.path(), "Journal/Welcome.md"),
+        "Hello from Open Notes, edited locally.\n"
+    );
+    let log = git_ok(work.path(), &["log", "--pretty=%s", "-3"]);
+    assert!(log.contains("Edit from another machine"));
+    assert!(
+        log.contains("Update 2 notes")
+            || log.contains("Add Plan")
+            || log.contains("Organize notes"),
+        "log:\n{log}"
+    );
+    assert!(
+        git_ok(work.path(), &["status", "--porcelain"])
+            .trim()
+            .is_empty()
+    );
+
+    // Deleting a note and a folder removes them from the remote too.
+    let job3 = PersistJob {
+        author: account,
+        ops: vec![
+            Op::DeleteNote {
+                path: "Ideas/Plan.md".into(),
+            },
+            Op::DeleteFolder {
+                path: "Journal".into(),
+            },
+        ],
+    };
+    persist_in(work.path(), &job3).unwrap();
+    let tree = git_ok(bare.path(), &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.trim().is_empty(), "everything deleted:\n{tree}");
+}

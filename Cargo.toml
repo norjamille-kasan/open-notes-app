@@ -1,0 +1,17 @@
+[package]
+name = "open-notes"
+version = "0.1.0"
+edition = "2024"
+description = "A minimal, Markdown-native note-taking app backed by a GitHub repository."
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+codegen-units = 32
+
+[profile.dev.package."*"]
+debug = false
+codegen-units = 16

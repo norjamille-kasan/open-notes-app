@@ -1,0 +1,461 @@
+//! Focus-trapped modal dialogs: new/rename folder, delete confirmation, move note, and links.
+
+use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text, text_input};
+
+use crate::state::{Dialog, State};
+use crate::theme::Palette;
+use crate::theme::{CHECK, FOLDER, NOTE, PENCIL, TRASH, icon_path, palette, type_};
+use crate::view::widgets::{danger_button, dialog_input_style, ghost_button, primary_button};
+
+const INPUT: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
+
+pub fn dialog(s: &State, dark: bool) -> El {
+    let p = palette(dark);
+    let Some(d) = &s.dialog else {
+        return el();
+    };
+    let card = match d {
+        Dialog::NewFolder {
+            parent,
+            name,
+            error,
+        } => new_folder(parent, name, error.as_deref(), p),
+        Dialog::RenameFolder {
+            folder,
+            name,
+            error,
+        } => rename_folder(folder, name, error.as_deref(), p),
+        Dialog::DeleteFolder { folder, count } => delete_folder(folder, *count, p),
+        Dialog::DeleteNote { title, .. } => delete_note(title, p),
+        Dialog::MoveNote { note_id } => move_note(s, *note_id, p),
+        Dialog::Link { url, error } => link(s, url, error.as_deref(), p),
+    };
+    el().key("dialog-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: if dark { 0.55 } else { 0.32 },
+        })
+        .child(card)
+}
+
+fn card(key: &'static str, p: Palette) -> El {
+    col()
+        .key(key)
+        .role("dialog")
+        .w(440.0)
+        .padding(24.0)
+        .gap(14.0)
+        .radius(18.0)
+        .fill(p.sheet)
+        .border(1.0, p.line)
+        .shadow(16.0, 44.0, p.shadow)
+        .modal_tx(true, |s: &mut State, tx: &mut rune::Tx| s.close_dialog(tx))
+        .on_escape(|s: &mut State, tx: &mut rune::Tx| s.close_dialog(tx))
+}
+
+fn header(
+    icon: &'static str,
+    title: &str,
+    subtitle: Option<String>,
+    danger: bool,
+    p: Palette,
+) -> El {
+    let icon_bg = if danger { p.danger_soft } else { p.accent_soft };
+    let icon_fg = if danger { p.danger } else { p.accent };
+    let text_col = col().grow(1.0).shrink().gap(3.0).child(
+        text(title.to_string())
+            .font(type_::DIALOG_TITLE)
+            .color(p.ink),
+    );
+    let text_col = if let Some(sub) = subtitle {
+        text_col.child(
+            text(sub)
+                .font(type_::SMALL)
+                .color(p.ink_soft)
+                .w_full()
+                .wrap(),
+        )
+    } else {
+        text_col
+    };
+    row()
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(
+            el().size(36.0, 36.0)
+                .radius(10.0)
+                .fill(icon_bg)
+                .center()
+                .child(icon_path(icon, 17.0, icon_fg)),
+        )
+        .child(text_col)
+}
+
+fn error_line(error: Option<&str>, p: Palette) -> Option<El> {
+    error.map(|err| {
+        text(err.to_string())
+            .key("dialog-error")
+            .role("alert")
+            .font(type_::SMALL)
+            .color(p.danger)
+            .w_full()
+            .wrap()
+    })
+}
+
+fn footer(cancel: El, actions: Vec<El>, p: Palette) -> El {
+    let mut right = row().gap(8.0);
+    for a in actions {
+        right = right.child(a);
+    }
+    row()
+        .w_full()
+        .pt(4.0)
+        .justify_between()
+        .center_y()
+        .child(cancel)
+        .child(right)
+        .focus_ring(0.0, 0.0, p.accent)
+}
+
+fn cancel_button(p: Palette) -> El {
+    ghost_button("dialog-cancel", "Cancel", p, |s, tx| s.close_dialog(tx))
+}
+
+fn new_folder(parent: &str, name: &rune::TextEdit, error: Option<&str>, p: Palette) -> El {
+    let mut c = card("dialog-new-folder", p).child(header(
+        FOLDER,
+        "New folder",
+        Some(format!(
+            "It will be created inside {}.",
+            if parent.is_empty() {
+                "Notes".to_string()
+            } else {
+                parent.to_string()
+            }
+        )),
+        false,
+        p,
+    ));
+    c = c.child(dialog_input_style(
+        text_input(name, INPUT)
+            .key("dialog-input")
+            .label("Folder name")
+            .placeholder("e.g. Reading, Projects, Journal", p.ink_faint)
+            .autofocus()
+            .select_all_on_focus(true)
+            .w_full()
+            .on_edit_opt(|s: &mut State| match s.dialog.as_mut() {
+                Some(Dialog::NewFolder { name, .. }) => Some(name),
+                _ => None,
+            })
+            .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+                s.submit_new_folder();
+                if s.dialog.is_none() {
+                    tx.focus("note-editor", false);
+                }
+            }),
+        p,
+    ));
+    if let Some(err) = error_line(error, p) {
+        c = c.child(err);
+    }
+    c.child(footer(
+        cancel_button(p),
+        vec![primary_button(
+            "dialog-submit",
+            "Create folder",
+            p,
+            |s: &mut State, tx: &mut rune::Tx| {
+                s.submit_new_folder();
+                if s.dialog.is_none() {
+                    tx.focus("note-editor", false);
+                }
+            },
+        )],
+        p,
+    ))
+}
+
+fn rename_folder(folder: &str, name: &rune::TextEdit, error: Option<&str>, p: Palette) -> El {
+    let mut c = card("dialog-rename-folder", p).child(header(
+        PENCIL,
+        "Rename folder",
+        Some(format!("Notes inside {} move with it.", folder)),
+        false,
+        p,
+    ));
+    c = c.child(dialog_input_style(
+        text_input(name, INPUT)
+            .key("dialog-input")
+            .label("Folder name")
+            .placeholder("Folder name", p.ink_faint)
+            .autofocus()
+            .select_all_on_focus(true)
+            .w_full()
+            .on_edit_opt(|s: &mut State| match s.dialog.as_mut() {
+                Some(Dialog::RenameFolder { name, .. }) => Some(name),
+                _ => None,
+            })
+            .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+                s.submit_rename_folder();
+                if s.dialog.is_none() {
+                    tx.focus("note-editor", false);
+                }
+            }),
+        p,
+    ));
+    if let Some(err) = error_line(error, p) {
+        c = c.child(err);
+    }
+    c.child(footer(
+        cancel_button(p),
+        vec![primary_button(
+            "dialog-submit",
+            "Rename",
+            p,
+            |s: &mut State, tx: &mut rune::Tx| {
+                s.submit_rename_folder();
+                if s.dialog.is_none() {
+                    tx.focus("note-editor", false);
+                }
+            },
+        )],
+        p,
+    ))
+}
+
+fn delete_folder(folder: &str, count: usize, p: Palette) -> El {
+    let name = folder.rsplit('/').next().unwrap_or(folder);
+    let body = if count == 0 {
+        format!("The empty folder “{name}” will be removed from open-notes on your next save.")
+    } else {
+        format!(
+            "“{name}” and its {} note{} will be removed from open-notes on your next save. Git history keeps a copy if you change your mind.",
+            count,
+            if count == 1 { "" } else { "s" }
+        )
+    };
+    card("dialog-delete-folder", p)
+        .child(header(TRASH, "Delete folder?", Some(body), true, p))
+        .child(footer(
+            cancel_button(p).autofocus(),
+            vec![danger_button(
+                "dialog-submit",
+                "Delete folder",
+                p,
+                |s: &mut State, tx: &mut rune::Tx| {
+                    s.delete_folder_now(tx);
+                    tx.focus("note-editor", false);
+                },
+            )],
+            p,
+        ))
+}
+
+fn delete_note(title: &str, p: Palette) -> El {
+    let body = format!(
+        "“{title}” will be removed from open-notes on your next save. Git history keeps a copy if you change your mind."
+    );
+    card("dialog-delete-note", p)
+        .child(header(TRASH, "Delete note?", Some(body), true, p))
+        .child(footer(
+            cancel_button(p).autofocus(),
+            vec![danger_button(
+                "dialog-submit",
+                "Delete note",
+                p,
+                |s: &mut State, tx: &mut rune::Tx| {
+                    s.delete_note_now(tx);
+                    tx.focus("note-editor", false);
+                },
+            )],
+            p,
+        ))
+}
+
+fn move_note(s: &State, note_id: u64, p: Palette) -> El {
+    let note = s.note(note_id);
+    let current = note.map(|n| n.folder.clone()).unwrap_or_default();
+    let title = note
+        .map(|n| n.display_title())
+        .unwrap_or_else(|| "Note".into());
+    let rows = 1 + s.folders.len();
+    let list_h = (rows as f32 * 36.0 + 4.0).min(280.0);
+
+    let mut list = col().key("move-list").w_full().gap(2.0).child(move_row(
+        String::new(),
+        "Notes (top level)".into(),
+        0,
+        current.is_empty(),
+        note_id,
+        p,
+    ));
+    for folder in &s.folders {
+        let depth = folder.matches('/').count();
+        let label = folder.rsplit('/').next().unwrap_or(folder).to_string();
+        list = list.child(move_row(
+            folder.clone(),
+            label,
+            depth,
+            current == *folder,
+            note_id,
+            p,
+        ));
+    }
+    let scroll = col()
+        .key("move-scroll")
+        .w_full()
+        .h(list_h)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list);
+
+    card("dialog-move-note", p)
+        .child(header(
+            FOLDER,
+            "Move note",
+            Some(format!("Choose a folder for “{title}”.")),
+            false,
+            p,
+        ))
+        .child(scroll)
+        .child(footer(cancel_button(p), Vec::new(), p))
+}
+
+fn move_row(
+    folder: String,
+    label: String,
+    depth: usize,
+    selected: bool,
+    note_id: u64,
+    p: Palette,
+) -> El {
+    let target = folder.clone();
+    row()
+        .key(format!("move-to-{folder}"))
+        .role("button")
+        .label(format!("Move to {label}"))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(34.0)
+        .pl(10.0 + depth as f32 * 14.0)
+        .pr(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if selected {
+            p.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if selected {
+            p.accent_soft
+        } else {
+            p.ink.alpha(0.05)
+        })
+        .press_fill(p.ink.alpha(0.09))
+        .focus_ring(2.0, 1.0, p.accent)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            let was = s.dialog.is_some();
+            s.move_note_to(note_id, target.clone());
+            if was && s.dialog.is_none() {
+                tx.focus("note-editor", false);
+            }
+        })
+        .child(icon_path(
+            if folder.is_empty() { NOTE } else { FOLDER },
+            15.0,
+            if selected { p.accent } else { p.ink_soft },
+        ))
+        .child(
+            text(label)
+                .font(if selected {
+                    type_::LABEL_STRONG
+                } else {
+                    type_::LABEL
+                })
+                .color(if selected { p.accent } else { p.ink })
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(if selected {
+            icon_path(CHECK, 14.0, p.accent)
+        } else {
+            el().size(14.0, 14.0)
+        })
+}
+
+fn link(s: &State, url: &rune::TextEdit, error: Option<&str>, p: Palette) -> El {
+    let has_link = s.selected().and_then(|n| n.edit.active_link()).is_some();
+    let mut c = card("dialog-link", p).child(header(
+        crate::theme::LINK,
+        if has_link { "Edit link" } else { "Add link" },
+        Some("The link applies to the selected text. Leave the address without https:// and it will be added.".into()),
+        false,
+        p,
+    ));
+    c = c.child(dialog_input_style(
+        text_input(url, INPUT)
+            .key("dialog-input")
+            .label("Link address")
+            .placeholder("https://example.com", p.ink_faint)
+            .autofocus()
+            .select_all_on_focus(true)
+            .w_full()
+            .on_edit_opt(|s: &mut State| match s.dialog.as_mut() {
+                Some(Dialog::Link { url, .. }) => Some(url),
+                _ => None,
+            })
+            .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+                s.submit_link();
+                if s.dialog.is_none() {
+                    tx.focus("note-editor", false);
+                }
+            }),
+        p,
+    ));
+    if let Some(err) = error_line(error, p) {
+        c = c.child(err);
+    }
+    let left: El = if has_link {
+        ghost_button(
+            "dialog-remove-link",
+            "Remove link",
+            p,
+            |s: &mut State, tx: &mut rune::Tx| {
+                s.remove_link();
+                tx.focus("note-editor", false);
+            },
+        )
+    } else {
+        el().w(1.0)
+    };
+    c.child(footer(
+        left,
+        vec![
+            cancel_button(p),
+            primary_button(
+                "dialog-submit",
+                if has_link { "Update link" } else { "Add link" },
+                p,
+                |s: &mut State, tx: &mut rune::Tx| {
+                    s.submit_link();
+                    if s.dialog.is_none() {
+                        tx.focus("note-editor", false);
+                    }
+                },
+            ),
+        ],
+        p,
+    ))
+}
