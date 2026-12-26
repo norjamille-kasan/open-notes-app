@@ -489,7 +489,8 @@ fn tree_level(
         out = out.child(sidebar_note_row(
             note,
             selected,
-            8.0 + depth as f32 * 14.0,
+            // Reserve the same chevron space as sibling folders so files align with them.
+            8.0 + depth as f32 * 14.0 + 23.0,
             p,
         ));
     }
