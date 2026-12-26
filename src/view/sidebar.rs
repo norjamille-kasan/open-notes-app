@@ -2,17 +2,16 @@
 
 use rune::{Align, Color, Cursor, El, ScrollSpec, Spring, Tx, col, el, row, text, text_input};
 
-use crate::state::{Note, State};
+use crate::state::{Note, State, folder_of};
 use crate::theme::{
     CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FOLDER_OPEN, LOCK, NOTE, PENCIL, PLUS, REFRESH,
     SEARCH, TRASH, Theme, X, icon_path, type_,
 };
 use crate::view::widgets::{
-    brand_mark, folder_display, icon_button, icon_button_tinted, initials, shortcut, status_dot,
+    brand_mark, icon_button, icon_button_tinted, initials, shortcut, status_dot,
 };
 
 pub fn sidebar(s: &State, p: crate::theme::Palette) -> El {
-    let total = s.total_count();
     let account_name = s
         .account
         .as_ref()
@@ -244,198 +243,35 @@ pub fn sidebar(s: &State, p: crate::theme::Palette) -> El {
         .pb(4.0)
         .center_y()
         .justify_between()
-        .child(text("FOLDERS").font(type_::SECTION).color(p.ink_faint))
+        .child(text("FILES").font(type_::SECTION).color(p.ink_faint))
         .child(folder_actions);
 
-    let mut tree = col().key("folder-tree").w_full().gap(1.0);
-    let all_selected = s.selected_folder.is_none();
-    let all_row = row()
-        .key("folder-all")
-        .role("button")
-        .label(format!("All notes, {total} notes"))
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .w_full()
-        .h(32.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .radius(8.0)
-        .fill(if all_selected {
-            p.accent_soft
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(if all_selected {
-            p.accent_soft
-        } else {
-            p.ink.alpha(0.05)
-        })
-        .press_fill(p.ink.alpha(0.09))
-        .focus_ring(2.0, 1.0, p.accent)
-        .on_press(|s: &mut State, tx: &mut Tx| s.select_folder(None, tx))
-        .child(icon_path(
-            NOTE,
-            15.0,
-            if all_selected { p.accent } else { p.ink_soft },
-        ))
-        .child(
-            text("All notes")
-                .font(if all_selected {
-                    type_::LABEL_STRONG
-                } else {
-                    type_::LABEL
-                })
-                .color(if all_selected { p.accent } else { p.ink_soft })
-                .grow(1.0)
-                .truncate(),
-        )
-        .child(
-            text(total.to_string())
-                .font(type_::TINY)
-                .color(if all_selected { p.accent } else { p.ink_faint }),
-        );
-    tree = tree.child(all_row);
-
-    for (folder, depth, has_children) in s.visible_folders() {
-        let folder_owned = folder.to_string();
-        let selected = s.selected_folder.as_deref() == Some(folder);
-        let collapsed = s.collapsed.contains(folder);
-        let name = folder.rsplit('/').next().unwrap_or(folder).to_string();
-        let count = s.folder_count(folder);
-        let indent = 8.0 + depth as f32 * 14.0;
-        let fg = if selected { p.accent } else { p.ink_soft };
-        let row_fill = if selected {
-            p.accent_soft
-        } else {
-            Color::TRANSPARENT
-        };
-
-        let chevron: El = if has_children {
-            let f = folder_owned.clone();
-            let glyph = if collapsed {
-                CHEVRON_RIGHT
-            } else {
-                CHEVRON_DOWN
-            };
-            el().key(format!("collapse-{folder}"))
-                .role("button")
-                .label(if collapsed {
-                    format!("Expand {name}")
-                } else {
-                    format!("Collapse {name}")
-                })
-                .cursor(Cursor::Pointer)
-                .size(18.0, 18.0)
-                .center()
-                .radius(5.0)
-                .hover_fill(p.ink.alpha(0.08))
-                .on_press(move |s: &mut State| s.toggle_collapsed(&f))
-                .child(icon_path(glyph, 12.0, p.ink_faint))
-        } else {
-            el().size(18.0, 18.0)
-        };
-
-        let f = folder_owned.clone();
-        let folder_row = row()
-            .key(format!("folder-{folder}"))
-            .role("button")
-            .label(format!("{name}, {count} notes"))
-            .focusable(true)
-            .press_on_return()
-            .cursor(Cursor::Pointer)
-            .w_full()
-            .h(32.0)
-            .pl(indent)
-            .pr(8.0)
-            .gap(5.0)
-            .center_y()
-            .radius(8.0)
-            .fill(row_fill)
-            .hover_fill(if selected {
-                p.accent_soft
-            } else {
-                p.ink.alpha(0.05)
-            })
-            .press_fill(p.ink.alpha(0.09))
-            .focus_ring(2.0, 1.0, p.accent)
-            .on_press(move |s: &mut State, tx: &mut Tx| s.select_folder(Some(f.clone()), tx))
-            .child(chevron)
-            .child(icon_path(
-                if selected || (has_children && !collapsed) {
-                    FOLDER_OPEN
-                } else {
-                    FOLDER
-                },
-                15.0,
-                fg,
-            ))
-            .child(
-                text(name)
-                    .font(if selected {
-                        type_::LABEL_STRONG
-                    } else {
-                        type_::LABEL
-                    })
-                    .color(fg)
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-            )
-            .child(
-                text(if count == 0 {
-                    String::new()
-                } else {
-                    count.to_string()
-                })
-                .font(type_::TINY)
-                .color(if selected { p.accent } else { p.ink_faint }),
-            );
-        tree = tree.child(folder_row);
-    }
-
-    let visible = s.visible_notes();
-    let query = s.search.text.trim().to_string();
-    let searching = !query.is_empty();
-    let mut notes_section = col().w_full().pt(12.0).gap(2.0).child(
-        row()
-            .w_full()
-            .px(10.0)
-            .pb(4.0)
-            .gap(8.0)
-            .center_y()
-            .child(text("NOTES").font(type_::SECTION).color(p.ink_faint))
-            .child(el().grow(1.0))
-            .child(
-                text(visible.len().to_string())
-                    .font(type_::TINY)
-                    .color(p.ink_faint),
-            ),
-    );
-    if visible.is_empty() {
-        let message = if searching {
-            format!("No notes match “{query}”.")
-        } else if s.notes.is_empty() {
-            "No notes yet. Press New note to start writing.".to_string()
-        } else {
-            "No notes in this folder.".to_string()
-        };
-        notes_section = notes_section.child(
-            text(message)
+    let query_text = s.search.text.trim().to_string();
+    let searching = !query_text.is_empty();
+    let no_search_match = searching && !s.notes.iter().any(|n| s.note_matches_query(n));
+    let mut tree = col().key("file-tree").w_full().gap(1.0);
+    if no_search_match {
+        tree = tree.child(
+            text(format!("No notes match “{query_text}”."))
                 .font(type_::SMALL)
                 .color(p.ink_faint)
                 .w_full()
                 .px(10.0)
-                .py(8.0)
+                .py(10.0)
+                .wrap(),
+        );
+    } else if s.notes.is_empty() && s.folders.is_empty() && !searching {
+        tree = tree.child(
+            text("No notes yet. Press New note to start writing.")
+                .font(type_::SMALL)
+                .color(p.ink_faint)
+                .w_full()
+                .px(10.0)
+                .py(10.0)
                 .wrap(),
         );
     } else {
-        for note in &visible {
-            let selected = s.selected_note == Some(note.id);
-            let show_folder = s.selected_folder.is_none() && !note.folder.is_empty();
-            notes_section = notes_section.child(sidebar_note_row(note, selected, show_folder, &p));
-        }
+        tree = tree.child(tree_level(s, "", 0, searching, p));
     }
 
     let scroll = col()
@@ -449,8 +285,7 @@ pub fn sidebar(s: &State, p: crate::theme::Palette) -> El {
         .px(10.0)
         .pt(2.0)
         .pb(8.0)
-        .child(tree)
-        .child(notes_section);
+        .child(tree);
 
     let knob = el()
         .key("auto-save-knob")
@@ -616,12 +451,152 @@ pub fn sidebar(s: &State, p: crate::theme::Palette) -> El {
         .child(footer)
 }
 
-fn sidebar_note_row(
-    note: &Note,
-    selected: bool,
-    show_folder: bool,
-    p: &crate::theme::Palette,
+fn tree_level(
+    s: &State,
+    parent: &str,
+    depth: usize,
+    searching: bool,
+    p: crate::theme::Palette,
 ) -> El {
+    let mut out = col().w_full().gap(1.0);
+    for folder in &s.folders {
+        if folder_of(folder) != parent {
+            continue;
+        }
+        if searching && !folder_has_match(s, folder) {
+            continue;
+        }
+        out = out.child(sidebar_folder_row(s, folder, depth, searching, p));
+        let collapsed = !searching && s.collapsed.contains(folder);
+        if !collapsed {
+            out = out.child(tree_level(s, folder, depth + 1, searching, p));
+        }
+    }
+    let mut notes: Vec<&Note> = s
+        .notes
+        .iter()
+        .filter(|n| n.folder == parent)
+        .filter(|n| !searching || s.note_matches_query(n))
+        .collect();
+    notes.sort_by(|a, b| {
+        a.display_title()
+            .to_lowercase()
+            .cmp(&b.display_title().to_lowercase())
+            .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+    });
+    for note in notes {
+        let selected = s.selected_note == Some(note.id);
+        out = out.child(sidebar_note_row(
+            note,
+            selected,
+            8.0 + depth as f32 * 14.0,
+            p,
+        ));
+    }
+    out
+}
+
+fn folder_has_match(s: &State, folder: &str) -> bool {
+    let prefix = format!("{folder}/");
+    s.notes
+        .iter()
+        .any(|n| (n.folder == folder || n.folder.starts_with(&prefix)) && s.note_matches_query(n))
+}
+
+fn sidebar_folder_row(
+    s: &State,
+    folder: &str,
+    depth: usize,
+    searching: bool,
+    p: crate::theme::Palette,
+) -> El {
+    let selected = s.selected_folder.as_deref() == Some(folder);
+    let collapsed = !searching && s.collapsed.contains(folder);
+    let name = folder.rsplit('/').next().unwrap_or(folder).to_string();
+    let prefix = format!("{folder}/");
+    let has_items = s.folders.iter().any(|f| f.starts_with(&prefix))
+        || s.notes
+            .iter()
+            .any(|n| n.folder == folder || n.folder.starts_with(&prefix));
+    let indent = 8.0 + depth as f32 * 14.0;
+    let fg = if selected { p.accent } else { p.ink_soft };
+    let chevron: El = if has_items {
+        let f = folder.to_string();
+        let glyph = if collapsed {
+            CHEVRON_RIGHT
+        } else {
+            CHEVRON_DOWN
+        };
+        el().key(format!("collapse-{folder}"))
+            .role("button")
+            .label(if collapsed {
+                format!("Expand {name}")
+            } else {
+                format!("Collapse {name}")
+            })
+            .cursor(Cursor::Pointer)
+            .size(18.0, 18.0)
+            .center()
+            .radius(5.0)
+            .hover_fill(p.ink.alpha(0.08))
+            .on_press(move |s: &mut State| s.toggle_collapsed(&f))
+            .child(icon_path(glyph, 12.0, p.ink_faint))
+    } else {
+        el().size(18.0, 18.0)
+    };
+    let f = folder.to_string();
+    row()
+        .key(format!("folder-{folder}"))
+        .role("button")
+        .label(format!("{name} folder"))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(30.0)
+        .pl(indent)
+        .pr(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if selected {
+            p.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if selected {
+            p.accent_soft
+        } else {
+            p.ink.alpha(0.05)
+        })
+        .press_fill(p.ink.alpha(0.09))
+        .focus_ring(2.0, 1.0, p.accent)
+        .on_press(move |s: &mut State, _tx: &mut Tx| s.select_folder_in_tree(&f))
+        .child(chevron)
+        .child(icon_path(
+            if selected || (has_items && !collapsed) {
+                FOLDER_OPEN
+            } else {
+                FOLDER
+            },
+            15.0,
+            fg,
+        ))
+        .child(
+            text(name)
+                .font(if selected {
+                    type_::LABEL_STRONG
+                } else {
+                    type_::LABEL
+                })
+                .color(fg)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+}
+
+fn sidebar_note_row(note: &Note, selected: bool, indent: f32, p: crate::theme::Palette) -> El {
     let id = note.id;
     let title = note.display_title();
     let icon = if note.secret { LOCK } else { NOTE };
@@ -638,8 +613,9 @@ fn sidebar_note_row(
         .press_on_return()
         .cursor(Cursor::Pointer)
         .w_full()
-        .px(10.0)
-        .py(8.0)
+        .pl(indent)
+        .pr(8.0)
+        .py(7.0)
         .gap(3.0)
         .radius(9.0)
         .fill(if selected { p.card } else { Color::TRANSPARENT })
@@ -664,21 +640,6 @@ fn sidebar_note_row(
         );
     if selected {
         card = card.border_sides([0.0, 0.0, 0.0, 2.5], p.accent);
-    }
-    if show_folder {
-        card = card.child(
-            row()
-                .w_full()
-                .gap(5.0)
-                .center_y()
-                .child(icon_path(FOLDER, 11.0, p.ink_faint))
-                .child(
-                    text(folder_display(&note.folder))
-                        .font(type_::TINY)
-                        .color(p.ink_faint)
-                        .truncate(),
-                ),
-        );
     }
     card
 }

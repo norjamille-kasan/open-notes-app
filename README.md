@@ -99,7 +99,7 @@ Open Notes is designed to feel instant:
 
 - **Warm starts paint from disk.** If a local checkout exists, the first frame is built from it without network or child processes; GitHub sync runs in the background and merges remote changes when it finishes. A cold first launch shows the splash while it clones.
 - **Off-thread everything.** Account checks, clone/fetch/rebase/commit/push, and autosave all run on Rune's `Latest` worker pool. The UI thread never touches files or the network while handling frames.
-- **Memoized panes.** The sidebar (folders and note list) is cached with `memo_with_hash`, so typing in a note and moving the caret only rebuild the editor. Note snippets are rescanned on save instead of on every keystroke.
+- **Memoized panes.** The sidebar tree of folders and notes is cached with `memo_with_hash`, so typing in a note and moving the caret only rebuild the editor. Note snippets are rescanned on save instead of on every keystroke.
 - **Parallel startup probes.** The signed-in account lookup and repository lookup overlap, so startup waits for one network round trip instead of two.
 - **Zero idle draw.** The view returns `false` from `poll` when nothing changed, so Rune skips frames while the window is at rest.
 - **Optimized release build.** `[profile.release]` uses thin LTO and strips symbols.

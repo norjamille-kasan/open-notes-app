@@ -686,13 +686,29 @@ impl State {
     }
 
     fn apply_select_note(&mut self, id: u64, tx: &mut Tx) {
-        if !self.notes.iter().any(|n| n.id == id) {
+        let Some(folder) = self.note(id).map(|n| n.folder.clone()) else {
             return;
-        }
+        };
         self.selected_note = Some(id);
+        self.selected_folder = if folder.is_empty() {
+            None
+        } else {
+            Some(folder)
+        };
         self.preview = true;
         self.dialog = None;
         tx.focus("note-editor", false);
+    }
+
+    pub fn select_folder_in_tree(&mut self, folder: &str) {
+        if self.folders.contains(folder) {
+            self.selected_folder = Some(folder.to_string());
+        }
+    }
+
+    pub fn note_matches_query(&self, note: &Note) -> bool {
+        let query = self.search.text.trim().to_lowercase();
+        query.is_empty() || note_matches(note, &query)
     }
 
     pub fn toggle_collapsed(&mut self, folder: &str) {
