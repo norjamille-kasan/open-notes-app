@@ -279,6 +279,7 @@ pub fn sidebar(s: &State, p: crate::theme::Palette) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .motion(Spring::NONE)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
