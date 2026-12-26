@@ -55,7 +55,6 @@ pub const UI_SCALE: f32 = 0.8;
 pub struct Palette {
     pub bg: Color,
     pub sidebar: Color,
-    pub list: Color,
     pub sheet: Color,
     pub card: Color,
     pub ink: Color,
@@ -72,7 +71,6 @@ pub struct Palette {
     pub danger_soft: Color,
     pub ok: Color,
     pub warn: Color,
-    pub chip: Color,
     pub shadow: Color,
     pub code_bg: Color,
     pub code_block_bg: Color,
@@ -92,7 +90,6 @@ pub fn palette(dark: bool) -> Palette {
         Palette {
             bg: c("#12110F"),
             sidebar: c("#181614"),
-            list: c("#1C1A17"),
             sheet: c("#211E1A"),
             card: c("#2A2621"),
             ink,
@@ -109,7 +106,6 @@ pub fn palette(dark: bool) -> Palette {
             danger_soft: danger.alpha(0.14),
             ok: c("#6DB88A"),
             warn: c("#E0B25C"),
-            chip: c("#2B2722"),
             shadow: c("#000000").alpha(0.45),
             code_bg: c("#322D25"),
             code_block_bg: c("#1B1916"),
@@ -123,7 +119,6 @@ pub fn palette(dark: bool) -> Palette {
         Palette {
             bg: c("#ECE7DE"),
             sidebar: c("#F2EEE6"),
-            list: c("#F8F5F0"),
             sheet: c("#FFFDF9"),
             card: c("#EBE5DB"),
             ink,
@@ -140,7 +135,6 @@ pub fn palette(dark: bool) -> Palette {
             danger_soft: c("#FBE9E6"),
             ok: c("#2E8058"),
             warn: c("#B7791F"),
-            chip: c("#E9E3D9"),
             shadow: c("#3A2E21").alpha(0.16),
             code_bg: c("#F2EADC"),
             code_block_bg: c("#F6F0E6"),
@@ -153,7 +147,6 @@ pub fn palette(dark: bool) -> Palette {
 pub mod type_ {
     use rune::TextStyle;
 
-    pub const COLUMN_TITLE: TextStyle = TextStyle::new(20.0, 600.0).lh(26.0).tracking(-0.35);
     pub const HERO: TextStyle = TextStyle::new(24.0, 600.0).lh(31.0).tracking(-0.4);
     pub const BRAND: TextStyle = TextStyle::new(15.0, 600.0).tracking(-0.2);
     pub const SECTION: TextStyle = TextStyle::new(10.5, 600.0).tracking(0.9);
@@ -161,8 +154,6 @@ pub mod type_ {
     pub const LABEL_STRONG: TextStyle = TextStyle::new(12.5, 600.0);
     pub const TINY: TextStyle = TextStyle::new(11.0, 500.0);
     pub const SMALL: TextStyle = TextStyle::new(11.5, 400.0);
-    pub const LIST_TITLE: TextStyle = TextStyle::new(14.5, 600.0).lh(19.0).tracking(-0.15);
-    pub const LIST_SNIPPET: TextStyle = TextStyle::new(12.5, 400.0).lh(18.0);
     pub const NOTE_TITLE: TextStyle = TextStyle::new(28.0, 600.0).lh(35.0).tracking(-0.6);
     pub const EDITOR: TextStyle = TextStyle::new(15.5, 400.0).lh(26.0).tracking(-0.03);
     pub const DIALOG_TITLE: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0).tracking(-0.2);

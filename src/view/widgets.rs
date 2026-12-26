@@ -155,34 +155,6 @@ pub fn ghost_button(
         .child(text(label).font(type_::LABEL_STRONG).color(pal.ink_soft))
 }
 
-pub fn secondary_button(
-    key: &'static str,
-    label: impl Into<String>,
-    pal: Palette,
-    f: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    let label = label.into();
-    row()
-        .key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .h(36.0)
-        .px(14.0)
-        .center_y()
-        .radius(10.0)
-        .fill(pal.sheet)
-        .border(1.0, pal.line)
-        .hover_fill(pal.ink.alpha(0.045))
-        .press_fill(pal.ink.alpha(0.09))
-        .press_scale(0.975)
-        .focus_ring(2.0, 2.0, pal.accent)
-        .on_press(f)
-        .child(text(label).font(type_::LABEL_STRONG).color(pal.ink))
-}
-
 pub fn danger_button(
     key: &'static str,
     label: impl Into<String>,
