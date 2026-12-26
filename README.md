@@ -19,7 +19,7 @@ Notes stay as plain `.md` files and folders as directories in a private GitHub r
 - **Auto-save toggle.** Auto-save is on by default: edits settle for about a second, then become a commit and a push. Turn it off with the switch above the account row in the sidebar to work in manual-save mode.
 - **Manual save when auto-save is off.** A Save button appears in the editor footer and `Ctrl/⌘ + S` saves immediately. Switching notes or folders, creating a note, closing the window, or quitting with unsaved changes opens an "Unsaved changes" prompt: Cancel, Save & continue, and for closing a Discard & close/quit option. The preference lives in `.open-notes.json` at the repository root, so it follows you to every machine.
 - **Safe sync.** Pending changes are flushed on title submit and before a manual sync. Conflicts with remote edits are reported in a banner without losing local work.
-- **Light and dark themes.** The app follows the system appearance by default. The **Dark mode** switch in the sidebar forces light or dark, and the choice is saved in `.open-notes.json` like the other settings.
+- **Themes.** Open **Appearance** in the sidebar to pick a theme: System, Light, Dark, Paper, Sepia, Graphite, Midnight, Nord, or Carbon. System follows the desktop appearance, and the choice is saved in `.open-notes.json` like the other settings.
 - **Compact scale.** The whole interface is rendered at 80% through `UI_SCALE` in `src/theme.rs`, so text, cards, inputs, and buttons stay dense. Change that constant to taste (for example `0.85` for larger or `0.75` for smaller).
 - **Keyboard shortcuts:** `Ctrl/⌘ N` new note, `Ctrl/⌘ F` search, `Ctrl/⌘ S` save now, `Ctrl/⌘ E` toggle preview.
 
@@ -121,7 +121,7 @@ cargo run -- --scene ready --theme light --snap target/ready-light.png
 cargo run -- --scene ready --theme dark --snap target/ready-dark.png
 ```
 
-Other scenes: `preview`, `dialog`, `new-folder`, `link`, `manual`, `manual-dirty`, `unsaved`, `secret`, `unlock`, `empty`, `welcome`, `error`, `loading`.
+Other scenes: `preview`, `dialog`, `new-folder`, `link`, `manual`, `manual-dirty`, `unsaved`, `secret`, `unlock`, `appearance`, `empty`, `welcome`, `error`, `loading`.
 `scripts/e2e.json` is a scripted input run (new note, type title and body) used with a temporary
 bare remote and `OPEN_NOTES_DIR`.
 

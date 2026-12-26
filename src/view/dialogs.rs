@@ -4,13 +4,14 @@ use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text, text_in
 
 use crate::state::{AfterUnsaved, Dialog, State};
 use crate::theme::Palette;
-use crate::theme::{ALERT, CHECK, FOLDER, LOCK, NOTE, PENCIL, TRASH, icon_path, palette, type_};
+use crate::theme::{
+    ALERT, CHECK, FOLDER, LOCK, NOTE, PALETTE, PENCIL, TRASH, Theme, icon_path, palette_for, type_,
+};
 use crate::view::widgets::{danger_button, dialog_input_style, ghost_button, primary_button};
 
 const INPUT: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
 
-pub fn dialog(s: &State, dark: bool) -> El {
-    let p = palette(dark);
+pub fn dialog(s: &State, p: Palette, dark: bool) -> El {
     let Some(d) = &s.dialog else {
         return el();
     };
@@ -43,6 +44,7 @@ pub fn dialog(s: &State, dark: bool) -> El {
             error,
             ..
         } => create_secret_passphrase(passphrase, confirm, error.as_deref(), p),
+        Dialog::Appearance => appearance(s, p),
     };
     el().key("dialog-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -57,10 +59,14 @@ pub fn dialog(s: &State, dark: bool) -> El {
 }
 
 fn card(key: &'static str, p: Palette) -> El {
+    card_sized(key, 440.0, p)
+}
+
+fn card_sized(key: &'static str, width: f32, p: Palette) -> El {
     col()
         .key(key)
         .role("dialog")
-        .w(440.0)
+        .w(width)
         .padding(24.0)
         .gap(14.0)
         .radius(18.0)
@@ -583,6 +589,160 @@ fn create_secret_passphrase(
         )],
         p,
     ))
+}
+
+fn appearance(s: &State, p: Palette) -> El {
+    let mut grid = col().w_full().gap(10.0);
+    for chunk in Theme::ALL.chunks(3) {
+        let mut grid_row = row().w_full().gap(10.0).items_start();
+        for &theme in chunk {
+            grid_row = grid_row.child(theme_card(theme, s.theme == theme, p));
+        }
+        grid = grid.child(grid_row);
+    }
+    card_sized("dialog-appearance", 720.0, p)
+        .child(header(
+            PALETTE,
+            "Appearance",
+            Some(
+                "Choose the colours for every surface. Your pick is saved with your notes.".into(),
+            ),
+            false,
+            p,
+        ))
+        .child(grid)
+        .child(footer(
+            el(),
+            vec![primary_button("dialog-submit", "Done", p, |s, tx| {
+                s.close_dialog(tx)
+            })],
+            p,
+        ))
+}
+
+fn theme_card(theme: Theme, selected: bool, p: Palette) -> El {
+    let name = theme.name();
+    let description = theme.description();
+    let mut name_row = row().w_full().gap(6.0).center_y().child(
+        text(name)
+            .font(type_::LABEL_STRONG)
+            .color(p.ink)
+            .grow(1.0)
+            .truncate(),
+    );
+    if selected {
+        name_row = name_row.child(
+            el().size(18.0, 18.0)
+                .radius(9.0)
+                .fill(p.accent)
+                .center()
+                .child(icon_path(CHECK, 11.0, p.accent_ink)),
+        );
+    }
+    col()
+        .key(format!("theme-{}", theme.as_str()))
+        .role("button")
+        .label(format!("{name} theme"))
+        .help(description)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(7.0)
+        .padding(10.0)
+        .radius(12.0)
+        .fill(p.sheet)
+        .border(
+            if selected { 1.5 } else { 1.0 },
+            if selected { p.accent } else { p.line },
+        )
+        .hover_fill(p.ink.alpha(0.035))
+        .press_fill(p.ink.alpha(0.08))
+        .focus_ring(2.0, 1.0, p.accent)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            s.set_theme(theme);
+            tx.set_color_scheme(theme.color_scheme());
+        })
+        .child(theme_preview(theme))
+        .child(name_row)
+        .child(
+            text(description)
+                .font(type_::TINY)
+                .color(p.ink_soft)
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn theme_preview(theme: Theme) -> El {
+    if theme == Theme::System {
+        row()
+            .w_full()
+            .h(66.0)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .child(theme_pane(Theme::Light))
+            .child(theme_pane(Theme::Dark))
+    } else {
+        col()
+            .w_full()
+            .h(66.0)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .child(theme_pane(theme))
+    }
+}
+
+fn theme_pane(theme: Theme) -> El {
+    let tp = palette_for(theme, false);
+    row()
+        .grow(1.0)
+        .h_full()
+        .fill(tp.bg)
+        .child(
+            col()
+                .w(27.0)
+                .h_full()
+                .fill(tp.sidebar)
+                .padding(5.0)
+                .gap(4.0)
+                .child(
+                    el().w_full()
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(tp.ink_faint.alpha(0.45)),
+                )
+                .child(
+                    el().w(15.0)
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(tp.ink_faint.alpha(0.30)),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .h_full()
+                .fill(tp.sheet)
+                .padding(7.0)
+                .gap(4.0)
+                .child(el().w(44.0).h(5.0).radius(2.5).fill(tp.ink))
+                .child(
+                    el().w(52.0)
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(tp.ink_faint.alpha(0.65)),
+                )
+                .child(
+                    el().w(36.0)
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(tp.ink_faint.alpha(0.45)),
+                )
+                .child(el().w(26.0).h(8.0).radius(4.0).fill(tp.accent)),
+        )
 }
 
 fn action_verb(after: &AfterUnsaved) -> &'static str {

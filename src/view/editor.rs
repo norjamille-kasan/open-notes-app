@@ -11,15 +11,14 @@ use crate::storage;
 use crate::theme::Palette;
 use crate::theme::{
     ALERT, CODE, EYE, FOLDER, FOLDER_INPUT, LINK, LIST, LIST_ORDERED, LOCK, PENCIL, QUOTE, TRASH,
-    icon_path, palette, type_,
+    icon_path, type_,
 };
 use crate::view::widgets::{
     centered_note_icon, folder_display, icon_button, icon_button_tinted, primary_button,
     relative_time, shortcut, status_dot,
 };
 
-pub fn editor_pane(s: &State, dark: bool) -> El {
-    let p = palette(dark);
+pub fn editor_pane(s: &State, p: Palette) -> El {
     let now = storage::now_ms();
     let sheet: El = match s.selected() {
         Some(note) if note.secret && note.locked => locked_note_sheet(note, &p),

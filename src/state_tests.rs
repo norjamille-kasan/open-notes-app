@@ -1092,3 +1092,12 @@ fn theme_preference_changes_and_marks_settings_dirty() {
     assert_eq!(s.theme, Theme::Light);
     assert_ne!(s.settings_rev, rev);
 }
+
+#[test]
+fn every_theme_round_trips_its_setting_name() {
+    for theme in Theme::ALL {
+        assert_eq!(Theme::parse(theme.as_str()), Some(theme));
+        assert!(!theme.name().is_empty());
+        assert!(!theme.description().is_empty());
+    }
+}

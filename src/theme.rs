@@ -10,22 +10,72 @@ pub enum Theme {
     System,
     Light,
     Dark,
+    Paper,
+    Sepia,
+    Graphite,
+    Midnight,
+    Nord,
+    Carbon,
 }
 
 impl Theme {
+    pub const ALL: [Theme; 9] = [
+        Theme::System,
+        Theme::Light,
+        Theme::Dark,
+        Theme::Paper,
+        Theme::Sepia,
+        Theme::Graphite,
+        Theme::Midnight,
+        Theme::Nord,
+        Theme::Carbon,
+    ];
+
     pub fn is_dark(self, system_dark: bool) -> bool {
         match self {
             Self::System => system_dark,
-            Self::Light => false,
-            Self::Dark => true,
+            Self::Light | Self::Paper | Self::Sepia | Self::Graphite => false,
+            Self::Dark | Self::Midnight | Self::Nord | Self::Carbon => true,
         }
     }
 
     pub fn color_scheme(self) -> ColorScheme {
         match self {
             Self::System => ColorScheme::System,
-            Self::Light => ColorScheme::Light,
-            Self::Dark => ColorScheme::Dark,
+            Self::Light | Self::Paper | Self::Sepia | Self::Graphite => ColorScheme::Light,
+            Self::Dark | Self::Midnight | Self::Nord | Self::Carbon => ColorScheme::Dark,
+        }
+    }
+
+    pub fn palette(self, system_dark: bool) -> Palette {
+        palette_for(self, system_dark)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::Paper => "Paper",
+            Self::Sepia => "Sepia",
+            Self::Graphite => "Graphite",
+            Self::Midnight => "Midnight",
+            Self::Nord => "Nord",
+            Self::Carbon => "Carbon",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::System => "Light by day, Dark at night.",
+            Self::Light => "Warm paper and ember accent.",
+            Self::Dark => "Ink and ember for night.",
+            Self::Paper => "Warm off-white, classic notebook.",
+            Self::Sepia => "Soft paper tones, easy on the eyes.",
+            Self::Graphite => "Cool greys, crisp contrast.",
+            Self::Midnight => "Deep blue-black, calm focus.",
+            Self::Nord => "Arctic slate and frost blues.",
+            Self::Carbon => "Near-black, high contrast.",
         }
     }
 
@@ -34,6 +84,12 @@ impl Theme {
             Self::System => "system",
             Self::Light => "light",
             Self::Dark => "dark",
+            Self::Paper => "paper",
+            Self::Sepia => "sepia",
+            Self::Graphite => "graphite",
+            Self::Midnight => "midnight",
+            Self::Nord => "nord",
+            Self::Carbon => "carbon",
         }
     }
 
@@ -42,6 +98,12 @@ impl Theme {
             "system" => Some(Self::System),
             "light" => Some(Self::Light),
             "dark" => Some(Self::Dark),
+            "paper" => Some(Self::Paper),
+            "sepia" => Some(Self::Sepia),
+            "graphite" => Some(Self::Graphite),
+            "midnight" => Some(Self::Midnight),
+            "nord" => Some(Self::Nord),
+            "carbon" => Some(Self::Carbon),
             _ => None,
         }
     }
@@ -80,6 +142,174 @@ pub struct Palette {
 
 fn c(s: &str) -> Color {
     hex(s).unwrap_or(Color::WHITE)
+}
+
+pub fn palette_for(theme: Theme, system_dark: bool) -> Palette {
+    match theme {
+        Theme::System => palette(system_dark),
+        Theme::Light => palette(false),
+        Theme::Dark => palette(true),
+        Theme::Paper => paper_palette(),
+        Theme::Sepia => sepia_palette(),
+        Theme::Graphite => graphite_palette(),
+        Theme::Midnight => midnight_palette(),
+        Theme::Nord => nord_palette(),
+        Theme::Carbon => carbon_palette(),
+    }
+}
+
+fn paper_palette() -> Palette {
+    let mut p = palette(false);
+    p.bg = c("#F3EEE3");
+    p.sidebar = c("#F8F3E9");
+    p.sheet = c("#FFFCF4");
+    p.card = c("#EDE5D6");
+    p.ink = c("#2B241B");
+    p.ink_soft = c("#6A5F50");
+    p.ink_faint = c("#988C7A");
+    p.line = c("#E1D7C4");
+    p.line_soft = c("#EDE4D3");
+    p.accent = c("#A8552F");
+    p.accent_hover = c("#964A26");
+    p.accent_press = c("#823F1F");
+    p.accent_soft = c("#F4E3D5");
+    p.accent_ink = c("#FFF9F2");
+    p.code_bg = c("#F1E8D8");
+    p.code_block_bg = c("#F8F2E7");
+    p.quote_bar = c("#D6B49A");
+    p.marker = c("#9A8B76");
+    p
+}
+
+fn sepia_palette() -> Palette {
+    let mut p = palette(false);
+    p.bg = c("#EFE3CE");
+    p.sidebar = c("#F3E9D8");
+    p.sheet = c("#FBF4E4");
+    p.card = c("#E8DAC0");
+    p.ink = c("#3A2E20");
+    p.ink_soft = c("#6F5D45");
+    p.ink_faint = c("#A08B6D");
+    p.line = c("#D9C8AC");
+    p.line_soft = c("#EADCC4");
+    p.accent = c("#9B5A2D");
+    p.accent_hover = c("#8A4E25");
+    p.accent_press = c("#77421E");
+    p.accent_soft = c("#F1E0C8");
+    p.accent_ink = c("#FFF8EC");
+    p.code_bg = c("#EADCC2");
+    p.code_block_bg = c("#F3E9D4");
+    p.quote_bar = c("#C7A67F");
+    p.marker = c("#8B7658");
+    p
+}
+
+fn graphite_palette() -> Palette {
+    let mut p = palette(false);
+    p.bg = c("#ECEFF2");
+    p.sidebar = c("#F2F5F8");
+    p.sheet = c("#FBFCFE");
+    p.card = c("#E4E8ED");
+    p.ink = c("#1E242C");
+    p.ink_soft = c("#57616D");
+    p.ink_faint = c("#8A94A1");
+    p.line = c("#D4DAE1");
+    p.line_soft = c("#E6EAEF");
+    p.accent = c("#3D6B8E");
+    p.accent_hover = c("#335D7D");
+    p.accent_press = c("#2A4E69");
+    p.accent_soft = c("#DDEAF4");
+    p.accent_ink = c("#F7FBFF");
+    p.code_bg = c("#E4EAF0");
+    p.code_block_bg = c("#F1F4F8");
+    p.quote_bar = c("#9FB2C3");
+    p.marker = c("#7E8895");
+    p.shadow = c("#1F2933").alpha(0.16);
+    p
+}
+
+fn midnight_palette() -> Palette {
+    let mut p = palette(true);
+    p.bg = c("#0B111C");
+    p.sidebar = c("#101826");
+    p.sheet = c("#141E30");
+    p.card = c("#1D2A42");
+    p.ink = c("#E9EFFA");
+    p.ink_soft = c("#9BABC4");
+    p.ink_faint = c("#6C7D98");
+    p.line = c("#283550");
+    p.line_soft = c("#1D2A40");
+    p.accent = c("#7C9BFF");
+    p.accent_hover = c("#93ADFF");
+    p.accent_press = c("#6884E6");
+    p.accent_soft = p.accent.alpha(0.16);
+    p.accent_ink = c("#0A1020");
+    p.danger = c("#F58A8A");
+    p.danger_soft = p.danger.alpha(0.14);
+    p.ok = c("#6BC7A3");
+    p.warn = c("#E6BC72");
+    p.shadow = c("#000000").alpha(0.5);
+    p.code_bg = c("#1B2740");
+    p.code_block_bg = c("#0F1726");
+    p.quote_bar = c("#4C6191");
+    p.marker = c("#9BABC4");
+    p
+}
+
+fn nord_palette() -> Palette {
+    let mut p = palette(true);
+    p.bg = c("#2E3440");
+    p.sidebar = c("#353C4A");
+    p.sheet = c("#3B4252");
+    p.card = c("#434C5E");
+    p.ink = c("#ECEFF4");
+    p.ink_soft = c("#D8DEE9");
+    p.ink_faint = c("#A6B0C0");
+    p.line = c("#4C566A");
+    p.line_soft = c("#3A4252");
+    p.accent = c("#88C0D0");
+    p.accent_hover = c("#9AD0DD");
+    p.accent_press = c("#76AAB8");
+    p.accent_soft = p.accent.alpha(0.18);
+    p.accent_ink = c("#26303D");
+    p.danger = c("#BF616A");
+    p.danger_soft = p.danger.alpha(0.18);
+    p.ok = c("#A3BE8C");
+    p.warn = c("#EBCB8B");
+    p.shadow = c("#000000").alpha(0.35);
+    p.code_bg = c("#434C5E");
+    p.code_block_bg = c("#2E3440");
+    p.quote_bar = c("#81A1C1");
+    p.marker = c("#D8DEE9");
+    p
+}
+
+fn carbon_palette() -> Palette {
+    let mut p = palette(true);
+    p.bg = c("#0A0A0A");
+    p.sidebar = c("#101010");
+    p.sheet = c("#151515");
+    p.card = c("#202020");
+    p.ink = c("#F5F5F5");
+    p.ink_soft = c("#B3B3B3");
+    p.ink_faint = c("#7C7C7C");
+    p.line = c("#2D2D2D");
+    p.line_soft = c("#202020");
+    p.accent = c("#7FB2FF");
+    p.accent_hover = c("#96C2FF");
+    p.accent_press = c("#6A9AE6");
+    p.accent_soft = p.accent.alpha(0.16);
+    p.accent_ink = c("#06101F");
+    p.danger = c("#FF6B6B");
+    p.danger_soft = p.danger.alpha(0.14);
+    p.ok = c("#5CD68A");
+    p.warn = c("#F0C36A");
+    p.shadow = c("#000000").alpha(0.6);
+    p.code_bg = c("#232323");
+    p.code_block_bg = c("#0F0F0F");
+    p.quote_bar = c("#5C5C5C");
+    p.marker = c("#B3B3B3");
+    p
 }
 
 pub fn palette(dark: bool) -> Palette {
@@ -199,3 +429,4 @@ pub const ALERT: &str = "M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 
 pub const LOCK: &str = "M5 11h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2zM7 11V7a5 5 0 0 1 10 0v4";
 pub const NOTE: &str =
     "M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5zM8 8h8M8 12h8M8 16h5";
+pub const PALETTE: &str = "M12 3a9 9 0 0 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1 0-4h4a5 5 0 0 0 0-10h-4zM7.5 10.5h.01M10 7h.01M14 7h.01M17 10h.01";

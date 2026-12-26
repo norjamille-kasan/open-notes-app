@@ -75,6 +75,11 @@ fn scenes() -> &'static [Scene] {
                 passphrase.replace_text("secret");
             }
         }),
+        ("appearance", |s| {
+            *s = State::demo();
+            s.theme = crate::theme::Theme::Paper;
+            s.open_appearance_dialog();
+        }),
         ("welcome", |s| {
             *s = State::scene_auth(
                 "GitHub CLI is not signed in. Run  gh auth login  in a terminal, then press Try again.",

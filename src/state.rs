@@ -113,6 +113,7 @@ pub enum Dialog {
         confirm: TextEdit,
         error: Option<String>,
     },
+    Appearance,
 }
 
 struct SentNote {
@@ -630,6 +631,10 @@ impl State {
         self.save_error = None;
         self.settings_dirty = true;
         self.settings_rev = self.settings_rev.wrapping_add(1);
+    }
+
+    pub fn open_appearance_dialog(&mut self) {
+        self.dialog = Some(Dialog::Appearance);
     }
 
     fn has_manual_unsaved(&self) -> bool {

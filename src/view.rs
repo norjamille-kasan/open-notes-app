@@ -10,20 +10,22 @@ use rune::memo::memo_with_hash;
 use rune::{Cx, El, KeyEvent, Tx, col, row};
 
 use crate::state::{Phase, State};
-use crate::theme::palette;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(crate::theme::UI_SCALE);
-    let dark = s.theme.is_dark(cx.system_dark());
+    let system_dark = cx.system_dark();
+    let dark = s.theme.is_dark(system_dark);
     match &s.phase {
         Phase::Loading => onboarding::loading_dark(dark),
         Phase::Auth(message) => onboarding::auth(message, dark),
         Phase::Error(message) => onboarding::error(message, dark),
         Phase::Ready => {
-            let p = palette(dark);
-            let sidebar = memo_with_hash("sidebar", sidebar::sidebar_version(s, dark), || {
-                sidebar::sidebar(s, dark)
-            });
+            let p = s.theme.palette(system_dark);
+            let sidebar = memo_with_hash(
+                "sidebar",
+                sidebar::sidebar_version(s, s.theme, system_dark),
+                || sidebar::sidebar(s, p),
+            );
             let mut root = col()
                 .key("root")
                 .w_full()
@@ -37,11 +39,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .grow(1.0)
                         .min_h(0.0)
                         .child(sidebar)
-                        .child(editor::editor_pane(s, dark)),
+                        .child(editor::editor_pane(s, p)),
                 )
                 .on_key_preview(shortcuts);
             if s.dialog.is_some() {
-                root = root.child(dialogs::dialog(s, dark));
+                root = root.child(dialogs::dialog(s, p, dark));
             }
             root
         }
